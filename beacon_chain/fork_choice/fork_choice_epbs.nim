@@ -10,6 +10,7 @@
 import
   std/[enumerate, sets],
   ../consensus_object_pools/[blockchain_dag, spec_cache],
+  ../spec/[beaconstate, validator],
   ./[fork_choice_types, proto_array]
 
 from ../spec/datatypes/gloas import
@@ -161,13 +162,39 @@ proc is_bid_compatible_with_head*(
 # https://github.com/ethereum/consensus-specs/blob/v1.7.0-beta.4/specs/gloas/fork-choice.md#modified-is_head_weak
 proc is_head_weak(
     self: var ForkChoice, head_root: Eth2Digest, dag: ChainDAGRef): bool =
-  # Calculate weight threshold for weak head
-  let reorg_threshold = calculate_committee_fraction(
-    self.checkpoints.justified.unslashed_active_balance,
-    dag.cfg.REORG_HEAD_WEIGHT_THRESHOLD)
-
   let proto_node = self.backend.proto_array.node(head_root).valueOr:
     return true
+
+  let
+    isPqDas = proto_node.bid.slot.epoch >= dag.cfg.PQ_DAS_FORK_EPOCH
+    pqDasCommitteesPerSlot =
+      if isPqDas:
+        let activeCount =
+          block:
+            let shuf = dag.getShufflingRef(
+              dag.head, proto_node.bid.slot.epoch, false)
+            if shuf.isSome:
+              count_active_validators(shuf.get)
+            else:
+              self.checkpoints.justified.balances.lenu64
+        clamp(
+          (activeCount + TARGET_AUDITED_ATTESTERS_PER_EPOCH - 1'u64) div
+            TARGET_AUDITED_ATTESTERS_PER_EPOCH,
+          1'u64, MAX_COMMITTEES_PER_SLOT_PQ_DAS)
+      else:
+        1'u64
+
+  # Calculate weight threshold for weak head
+  let reorg_threshold =
+    if isPqDas:
+      calculate_committee_fraction_pq_das(
+        self.checkpoints.justified.unslashed_active_balance,
+        dag.cfg.REORG_HEAD_WEIGHT_THRESHOLD,
+        pqDasCommitteesPerSlot)
+    else:
+      calculate_committee_fraction(
+        self.checkpoints.justified.unslashed_active_balance,
+        dag.cfg.REORG_HEAD_WEIGHT_THRESHOLD)
 
   var head_weight = proto_node.weight.Gwei
 
@@ -178,15 +205,106 @@ proc is_head_weak(
   dag.getBlockRef(head_root).isErrOr:
     dag.getShufflingRef(value, proto_node.bid.slot.epoch, true).isErrOr:
       template balances: untyped = self.checkpoints.justified.balances
+      var equivocating_weight = 0.Gwei
       for committee_index in get_committee_indices(value):
         for _, val in value.get_beacon_committee(
             proto_node.bid.slot, committee_index):
           if val < self.backend.votes.lenu64 and
               self.backend.votes[val].slot == FAR_FUTURE_SLOT and
               val < balances.lenu64:
-            head_weight += balances[val].effective_balance
+            equivocating_weight += balances[val].effective_balance
+      if isPqDas:
+        head_weight += Gwei(equivocating_weight.uint64 div pqDasCommitteesPerSlot)
+      else:
+        head_weight += equivocating_weight
 
   head_weight < reorg_threshold
+
+func is_finalization_ok_pq_das*(
+    state: pq_das.BeaconState, maxRounds: uint64): bool =
+  let roundsSince =
+    if state.current_ffg_round >= state.finalized_round:
+      state.current_ffg_round - state.finalized_round
+    else:
+      0'u64
+  roundsSince <= maxRounds
+
+func should_abandon_block_from_sampled_subnets*(
+    state: pq_das.BeaconState,
+    slot: Slot,
+    block_root: Eth2Digest,
+    sampled_subnets: openArray[uint64],
+    observed_votes: Table[ValidatorIndex, Eth2Digest]): bool =
+  ## Conservative high-margin sampled block abandonment:
+  ## Returns true ONLY when >= 80% of unslashed stake assigned to
+  ## ``sampled_subnets`` at ``slot`` has been observed AND >= 70% of that
+  ## observed stake voted AGAINST ``block_root``.
+  var
+    cache: StateCache
+    subnetSet: HashSet[uint64]
+  for sn in sampled_subnets:
+    subnetSet.incl sn
+  if subnetSet.len == 0:
+    return false
+
+  let committees_per_slot = get_committee_count_per_slot(
+    state, slot.epoch(), cache)
+  var sampled_validators: HashSet[ValidatorIndex]
+  for c_idx in 0'u64 ..< committees_per_slot:
+    let subnet = compute_subnet_for_attestation_pq_das(
+      committees_per_slot, slot, c_idx)
+    if subnet in subnetSet:
+      for _, idx in get_beacon_committee(state, slot, c_idx, cache):
+        if not state.validators.item(idx).slashed:
+          sampled_validators.incl idx
+
+  if sampled_validators.len == 0:
+    return false
+
+  var total_sampled_stake = 0'u64
+  for idx in sampled_validators:
+    total_sampled_stake += state.validators.item(idx).effective_balance.uint64
+  if total_sampled_stake == 0'u64:
+    return false
+
+  var
+    observed_stake = 0'u64
+    against_stake = 0'u64
+  for idx in sampled_validators:
+    observed_votes.withValue(idx, voteRoot):
+      let bal = state.validators.item(idx).effective_balance.uint64
+      observed_stake += bal
+      if voteRoot != block_root:
+        against_stake += bal
+
+  if observed_stake * SAMPLED_ABANDONMENT_SCALE <
+      total_sampled_stake * SAMPLED_ABANDONMENT_MIN_OBSERVATION_BPS:
+    return false
+
+  against_stake * SAMPLED_ABANDONMENT_SCALE >=
+    observed_stake * SAMPLED_ABANDONMENT_AGAINST_THRESHOLD_BPS
+
+func is_supernode_ffg_confirmed*(
+    state: pq_das.BeaconState,
+    supernode_target_votes: HashSet[ValidatorIndex]): bool =
+  ## True iff verified slashable target votes from >= 2/3 of active unslashed
+  ## effective balance have been observed across all 128 subnets.
+  let epoch = state.slot.epoch()
+  var
+    voted_balance = 0'u64
+    total_active_balance = 0'u64
+    any_voters = false
+  for vidx in state.validators.vindices:
+    let v = state.validators.item(vidx)
+    if is_active_validator(v, epoch):
+      total_active_balance += v.effective_balance.uint64
+      if not v.slashed and vidx in supernode_target_votes:
+        voted_balance += v.effective_balance.uint64
+        any_voters = true
+  if not any_voters:
+    return false
+  total_active_balance = max(EFFECTIVE_BALANCE_INCREMENT, total_active_balance)
+  voted_balance * 3'u64 >= total_active_balance * 2'u64
 
 # https://github.com/ethereum/consensus-specs/blob/v1.7.0-alpha.12/specs/gloas/fork-choice.md#new-should_apply_proposer_boost
 proc should_apply_proposer_boost*(
@@ -275,8 +393,12 @@ proc on_payload_attestation_message*(
     if vidx == valIdx:
       if tally.isNil:
         tally = self.backend.mgetPtcTally(beacon_block_root, slot)
-        tally.ptc_size = epochRef.ptc[slot.since_epoch_start].len
-        tally.isPq = epochRef.shufflingRef.isPq
+        if slot.epoch >= dag.cfg.PQ_DAS_FORK_EPOCH:
+          tally.ptc_size = int(PTC_SIZE_PQ_DAS)
+          tally.isPq = true
+        else:
+          tally.ptc_size = epochRef.ptc[slot.since_epoch_start].len
+          tally.isPq = epochRef.shufflingRef.isPq
       tally.voted[ptc_index] = true
       tally.present[ptc_index] = data.payload_present
       tally.available[ptc_index] = data.blob_data_available

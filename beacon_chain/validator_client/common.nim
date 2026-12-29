@@ -49,11 +49,12 @@ const
 
   ZeroTimeDiff* = TimeDiff(nanoseconds: 0'i64)
 
-static: doAssert(high(ConsensusFork) == ConsensusFork.Izar,
+static: doAssert(high(ConsensusFork) == ConsensusFork.PqDas,
           "Update OptionalForks constant!")
 const
-  OptionalForks* =
-    {ConsensusFork.Gloas, ConsensusFork.Heze, ConsensusFork.Izar}
+  OptionalForks* = {
+    ConsensusFork.Gloas, ConsensusFork.Heze, ConsensusFork.Izar,
+    ConsensusFork.PqDas}
     ## When a new ConsensusFork is added and before this fork is activated on
     ## `mainnet`, it should be part of `OptionalForks`.
     ## In this case, the client will ignore missing <FORKNAME>_VERSION
@@ -1243,7 +1244,8 @@ proc isPastGloasFork*(vc: ValidatorClientRef, epoch: Epoch): bool =
   # Izar builds on Gloas, whichever forks the schedule of a network
   # that starts with it lists
   vc.isPastConsensusFork(ConsensusFork.Gloas, epoch) or
-    vc.isPastConsensusFork(ConsensusFork.Izar, epoch)
+    vc.isPastConsensusFork(ConsensusFork.Izar, epoch) or
+    vc.isPastConsensusFork(ConsensusFork.PqDas, epoch)
 
 proc isPastIzarFork*(vc: ValidatorClientRef, epoch: Epoch): bool =
   ## `false` as well when the beacon nodes do not configure Izar.

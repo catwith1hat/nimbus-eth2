@@ -423,8 +423,9 @@ type
     of ConsensusFork.Electra:   electraData*:   ElectraSignedBlockContents
     of ConsensusFork.Fulu:      fuluData*:      FuluSignedBlockContents
     of ConsensusFork.Gloas:     gloasData*:     gloas.SignedBeaconBlock
-    of ConsensusFork.Izar:        izarData*:        izar.SignedBeaconBlock
+    of ConsensusFork.Izar:      izarData*:      izar.SignedBeaconBlock
     of ConsensusFork.Heze:      hezeData*:      heze.SignedBeaconBlock
+    of ConsensusFork.PqDas:     pqDasData*:     pq_das.SignedBeaconBlock
 
   ProduceBlockResponseV3* = ForkedMaybeBlindedBeaconBlock
 
@@ -447,6 +448,12 @@ type
     kzg_proofs*:                 fulu.KzgProofs
     blobs*:                      deneb.Blobs
 
+  PqDasProducedBlockContents* = object
+    `block`*:                    pq_das.BeaconBlock
+    execution_payload_envelope*: pq_das.PqDasExecutionPayloadEnvelope
+    kzg_proofs*:                 fulu.KzgProofs
+    blobs*:                      deneb.Blobs
+
   ForkedProducedBlockContents* = object
     case kind*: ConsensusFork
     of ConsensusFork.Gloas:
@@ -455,8 +462,39 @@ type
       izarData*: PqProducedBlockContents
     of ConsensusFork.Heze:
       hezeData*: HezeProducedBlockContents
+    of ConsensusFork.PqDas:
+      pqDasData*: PqDasProducedBlockContents
     else:
       discard
+
+  # Dual-signature VC -> BN submission for PQ-DAS
+  # (`vendor/beacon-APIs/types/pq_das/attestation.yaml`)
+  RestPqDasSingleAttestationSubmission* = object
+    committee_index*: uint64
+    attester_index*: uint64
+    data*: AttestationData
+    bls_signature*: Opt[ValidatorSig]
+    xmss_signature*: Opt[XMSSSignature]
+
+  RestPqDasSingleAttestationSubmissionSsz* = object
+    committee_index*: uint64
+    attester_index*: uint64
+    data*: AttestationData
+    bls_signature*: ByteList[Limit BLS_SIGNATURE_SIZE]
+    xmss_signature*: ByteList[XMSS_SIGNATURE_SIZE]
+
+  RestPqDasValidator* = object
+    pubkey*: ValidatorPubKey
+    withdrawal_credentials*: Eth2Digest
+    effective_balance*: Gwei
+    slashed*: bool
+    activation_eligibility_epoch*: Epoch
+    activation_epoch*: Epoch
+    exit_epoch*: Epoch
+    withdrawable_epoch*: Epoch
+    pq_pubkey*: XMSSPubkey
+    vrf_root*: VRFRoot
+    pq_activation_epoch*: Epoch
 
   ForkedProducedBlock* = object
     case includePayload*: bool
@@ -861,6 +899,11 @@ template withForkyBlck*(
     template forkyData: untyped {.inject, used.} = x.izarData
     template forkyBlck: untyped {.inject, used.} = x.izarData
     body
+  of ConsensusFork.PqDas:
+    const consensusFork {.inject, used.} = ConsensusFork.PqDas
+    template forkyData: untyped {.inject, used.} = x.pqDasData
+    template forkyBlck: untyped {.inject, used.} = x.pqDasData
+    body
   of ConsensusFork.Gloas:
     const consensusFork {.inject, used.} = ConsensusFork.Gloas
     template forkyData: untyped {.inject, used.} = x.gloasData
@@ -921,6 +964,10 @@ template withForkyProducedBlockContents*(
     const consensusFork {.inject, used.} = ConsensusFork.Heze
     template forkyContents: untyped {.inject, used.} = x.hezeData
     body
+  of ConsensusFork.PqDas:
+    const consensusFork {.inject, used.} = ConsensusFork.PqDas
+    template forkyContents: untyped {.inject, used.} = x.pqDasData
+    body
   else:
     raiseAssert "produceBlockV4: unsupported fork " & $x.kind
 
@@ -931,6 +978,8 @@ template ProducedBlockContents*(kind: static ConsensusFork): typedesc =
     PqProducedBlockContents
   elif kind == ConsensusFork.Heze:
     HezeProducedBlockContents
+  elif kind == ConsensusFork.PqDas:
+    PqDasProducedBlockContents
   else:
     {.error: "ProducedBlockContents unsupported in " & $kind.}
 
@@ -943,6 +992,9 @@ template init*(T: type ForkedProducedBlockContents,
 template init*(T: type ForkedProducedBlockContents,
                contents: HezeProducedBlockContents): T =
   T(kind: ConsensusFork.Heze, hezeData: contents)
+template init*(T: type ForkedProducedBlockContents,
+               contents: PqDasProducedBlockContents): T =
+  T(kind: ConsensusFork.PqDas, pqDasData: contents)
 
 func init*(T: type ForkedSignedBeaconBlock,
            contents: RestPublishedSignedBlockContents): T =
@@ -968,6 +1020,8 @@ func init*(T: type ForkedSignedBeaconBlock,
       ForkedSignedBeaconBlock.init(contents.izarData)
     of ConsensusFork.Heze:
       ForkedSignedBeaconBlock.init(contents.hezeData)
+    of ConsensusFork.PqDas:
+      ForkedSignedBeaconBlock.init(contents.pqDasData)
 
 func init*(t: typedesc[RestPublishedSignedBlockContents],
            blck: phase0.BeaconBlock, root: Eth2Digest,
@@ -1087,6 +1141,18 @@ func init*(t: typedesc[RestPublishedSignedBlockContents],
   RestPublishedSignedBlockContents(
     kind: ConsensusFork.Izar,
     izarData: izar.SignedBeaconBlock(
+      message: contents.`block`,
+      root: root,
+      signature: signature
+    )
+  )
+
+func init*(t: typedesc[RestPublishedSignedBlockContents],
+           contents: pq_das.BlockContents, root: Eth2Digest,
+           signature: ConsensusSignature): RestPublishedSignedBlockContents =
+  RestPublishedSignedBlockContents(
+    kind: ConsensusFork.PqDas,
+    pqDasData: pq_das.SignedBeaconBlock(
       message: contents.`block`,
       root: root,
       signature: signature

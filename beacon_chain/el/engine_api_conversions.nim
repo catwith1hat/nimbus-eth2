@@ -9,7 +9,7 @@
 
 import
   kzg4844/[kzg_abi, kzg],
-  ../spec/datatypes/[bellatrix, capella, deneb, electra, fulu, gloas, heze, izar],
+  ../spec/datatypes/[bellatrix, capella, deneb, electra, fulu, gloas, heze, izar, pq_das],
   ../spec/[eth2_ssz_serialization, state_transition_block],
   web3/engine_api_types
 
@@ -365,7 +365,8 @@ proc asEngineExecutionRequests*(
 
 # https://github.com/ethereum/consensus-specs/blob/02c6914d339734be9aacc6c1cb627970b27c4cd4/specs/heze/beacon-chain.md#modified-get_execution_requests_list
 proc asEngineExecutionRequests*(
-    execution_requests: heze.ExecutionRequests): seq[seq[byte]] =
+    execution_requests: heze.ExecutionRequests | pq_das.ExecutionRequests):
+    seq[seq[byte]] =
   static:
     doAssert DEPOSIT_REQUEST_TYPE == 0
     doAssert WITHDRAWAL_REQUEST_TYPE == 1

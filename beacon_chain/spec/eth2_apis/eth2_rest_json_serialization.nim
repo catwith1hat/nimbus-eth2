@@ -97,6 +97,9 @@ RestJson.useDefaultSerializationFor(
   FinalizationInfoObject,
   Fork,
   FuluSignedBlockContents,
+  PqDasProducedBlockContents,
+  RestPqDasSingleAttestationSubmission,
+  RestPqDasValidator,
   GetBlockHeaderResponse,
   GetBlockHeadersResponse,
   GetDistributedKeystoresResponse,
@@ -373,6 +376,30 @@ RestJson.useDefaultSerializationFor(
   RestPqPtcDuty,
   RestPqValidator,
   RestPqValidatorIdentity,
+  pq_das.Attestation,
+  pq_das.AttesterSlashing,
+  pq_das.AuditedSlot,
+  pq_das.BeaconBlock,
+  pq_das.BeaconBlockBody,
+  pq_das.BeaconState,
+  pq_das.BlockContents,
+  pq_das.BuilderPQRegistrationRequest,
+  pq_das.ExecutionRequests,
+  pq_das.IndexedAttestation,
+  pq_das.MetaDataV4,
+  pq_das.PqDasBuilder,
+  pq_das.PqDasExecutionPayloadEnvelope,
+  pq_das.PqDasPayloadAttestationMessage,
+  pq_das.PqDasProposerSlashing,
+  pq_das.PqDasSignedBeaconBlockHeader,
+  pq_das.PqDasSignedExecutionPayloadEnvelope,
+  pq_das.PqDasSignedExecutionPayloadEnvelopeContents,
+  pq_das.PqDasSignedProposerPreferences,
+  pq_das.PqDasSignedVoluntaryExit,
+  pq_das.PqDasSingleAttestation,
+  pq_das.PqDasValidator,
+  pq_das.SignedExecutionPayloadBid,
+  pq_das.ValidatorPQRegistrationRequest,
   heze.BeaconBlock,
   heze.BeaconBlockBody,
   heze.BeaconState,
@@ -820,6 +847,8 @@ proc readValue*(r: var RestJsonReader, value: var ForkedHashedBeaconState) {.rea
       toValue(izarData)
     of ConsensusFork.Heze:
       toValue(hezeData)
+    of ConsensusFork.PqDas:
+      toValue(pqDasData)
   except SerializationError:
     r.raiseUnexpectedValue(&"Incorrect {v.version} beacon state format")
 

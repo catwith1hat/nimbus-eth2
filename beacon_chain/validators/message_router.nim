@@ -161,7 +161,8 @@ proc publishRouteBlock(
 
 proc publishSidecars(
     router: ref MessageRouter,
-    _: gloas.SignedBeaconBlock | heze.SignedBeaconBlock | izar.SignedBeaconBlock,
+    _: gloas.SignedBeaconBlock | heze.SignedBeaconBlock |
+       izar.SignedBeaconBlock | pq_das.SignedBeaconBlock,
     sidecarsOpt: Opt[gloas.DataColumnSidecars]
 ): Future[Opt[gloas.DataColumnSidecars]] {.async: (raises: [CancelledError]).} =
   let cols = sidecarsOpt.get()
@@ -274,7 +275,8 @@ proc routeSignedBeaconBlock*(
 
 proc routeSignedBeaconBlock*(
     router: ref MessageRouter,
-    blck: gloas.SignedBeaconBlock | heze.SignedBeaconBlock | izar.SignedBeaconBlock,
+    blck: gloas.SignedBeaconBlock | heze.SignedBeaconBlock |
+          izar.SignedBeaconBlock | pq_das.SignedBeaconBlock,
     checkValidator: bool
 ): Future[RouteBlockResult] {.async: (raises: [CancelledError]).} =
   ## Same as pre-Gloas block but no sidecars publishing.
@@ -605,7 +607,8 @@ proc routeSignedContributionAndProof*(
   ok()
 
 proc routeSignedVoluntaryExit*(
-    router: ref MessageRouter, exit: SignedVoluntaryExit):
+    router: ref MessageRouter,
+    exit: SignedVoluntaryExit | PqDasSignedVoluntaryExit):
     Future[SendResult] {.async: (raises: [CancelledError]).} =
   if router[].dag.cfg.is_future_epoch(
       exit.message.epoch, router[].getCurrentBeaconTime()):
@@ -633,7 +636,8 @@ proc routeSignedVoluntaryExit*(
 proc routeAttesterSlashing*(
     router: ref MessageRouter,
     slashing:
-      electra.AttesterSlashing | gloas.AttesterSlashing | izar.AttesterSlashing):
+      electra.AttesterSlashing | gloas.AttesterSlashing |
+      izar.AttesterSlashing | pq_das.AttesterSlashing):
     Future[SendResult] {.async: (raises: [CancelledError]).} =
   block:
     let res =
@@ -654,7 +658,8 @@ proc routeAttesterSlashing*(
   ok()
 
 proc routeProposerSlashing*(
-    router: ref MessageRouter, slashing: ProposerSlashing | PqProposerSlashing):
+    router: ref MessageRouter,
+    slashing: ProposerSlashing | PqProposerSlashing | PqDasProposerSlashing):
     Future[SendResult] {.async: (raises: [CancelledError]).} =
   block:
     let res =
@@ -800,7 +805,7 @@ proc validateAndPublishEnvelope*(
 proc routeExecutionPayloadEnvelope*(
     router: ref MessageRouter,
     signedBlock: gloas.SignedBeaconBlock | heze.SignedBeaconBlock |
-                 izar.SignedBeaconBlock,
+                 izar.SignedBeaconBlock | pq_das.SignedBeaconBlock,
     signedEnvelope: ForkySignedExecutionPayloadEnvelope,
     sidecarsOpt: Opt[gloas.DataColumnSidecars],
     local = false
@@ -849,7 +854,8 @@ proc routeProposerPreferences*(
 
 proc routeExecutionPayloadBid*(
     router: ref MessageRouter,
-    signedBid: gloas.SignedExecutionPayloadBid):
+    signedBid: gloas.SignedExecutionPayloadBid |
+               pq_das.SignedExecutionPayloadBid):
     Future[SendResult] {.async: (raises: [CancelledError]).} =
   block:
     let res =
@@ -1010,4 +1016,83 @@ proc routePqProposerPreferences*(
       proposal_slot = signed_preferences.message.proposal_slot,
       error = res.error()
 
+  ok()
+
+# PQ-DAS routing
+
+proc routePqDasAttestation*(
+    router: ref MessageRouter, attestation: PqDasSingleAttestation,
+    subnet_id: uint64, checkSignature, checkValidator: bool):
+    Future[SendResult] {.async: (raises: [CancelledError]).} =
+  block:
+    let res = router[].processor.processPqDasAttestation(
+      MsgSource.api, attestation, subnet_id, checkSignature, checkValidator)
+    if not res.isGoodForSending:
+      warn "PQ-DAS attestation failed validation",
+        slot = attestation.data.slot,
+        attester_index = attestation.attester_index, error = res.error()
+      return err(res.error()[1])
+
+  let res = await router[].network.broadcastAttestation(subnet_id, attestation)
+  if res.isOk():
+    beacon_attestations_sent.inc()
+    info "PQ-DAS attestation sent",
+      slot = attestation.data.slot,
+      attester_index = attestation.attester_index, subnet_id
+  else:
+    notice "PQ-DAS attestation not sent",
+      slot = attestation.data.slot, error = res.error()
+  ok()
+
+proc routePqDasAttestation*(
+    router: ref MessageRouter, attestation: PqDasSingleAttestation):
+    Future[SendResult] {.async: (raises: [CancelledError]).} =
+  let wallTime = router[].getCurrentBeaconTime()
+  if router[].dag.cfg.is_future_slot(attestation.data.slot, wallTime):
+    return err("Attestation slot is from a future slot")
+  if router[].dag.cfg.is_future_epoch(attestation.data.target.epoch, wallTime):
+    return err("Attestation target is from a future epoch")
+
+  let
+    target = router[].dag.getBlockRef(attestation.data.target.root).valueOr:
+      return err("Attempt to send attestation for unknown target")
+    shufflingRef = router[].dag.getShufflingRef(
+        target, attestation.data.slot.epoch, false).valueOr:
+      return err("Cannot construct shuffling for attestation")
+    committees_per_slot = get_committee_count_per_slot_pq_das(shufflingRef)
+  if attestation.committee_index >= committees_per_slot:
+    return err("Invalid committee index in attestation")
+  let subnet_id = compute_subnet_for_attestation_pq_das(
+    committees_per_slot, attestation.data.slot, attestation.committee_index)
+  return await router.routePqDasAttestation(
+    attestation, subnet_id, checkSignature = true, checkValidator = true)
+
+proc routePqDasPayloadAttestationMessage*(
+    router: ref MessageRouter, message: PqDasPayloadAttestationMessage
+): Future[SendResult] {.async: (raises: [CancelledError]).} =
+  block:
+    let res = router[].processor.processPqDasPayloadAttestationMessage(message)
+    if not res.isGoodForSending:
+      return err(res.error()[1])
+  let res = await router[].network.broadcastPayloadAttestationMessage(message)
+  if res.isErr():
+    notice "PQ-DAS payload attestation not sent",
+      slot = message.data.slot, error = res.error()
+  ok()
+
+proc routePqDasProposerPreferences*(
+    router: ref MessageRouter,
+    signed_preferences: PqDasSignedProposerPreferences):
+    Future[SendResult] {.async: (raises: [CancelledError]).} =
+  block:
+    let res = router[].processor.processPqDasProposerPreferences(
+      MsgSource.api, signed_preferences)
+    if not res.isGoodForSending:
+      return err(res.error()[1])
+  let res =
+    await router[].network.broadcastProposerPreferences(signed_preferences)
+  if res.isErr():
+    notice "PQ-DAS proposer preferences not sent",
+      proposal_slot = signed_preferences.message.proposal_slot,
+      error = res.error()
   ok()

@@ -181,6 +181,17 @@ func sigKey*(signature: XMSSSignature): ValidatorSig =
   res.blob[0 ..< 32] = eth2digest(signature.blob).data
   res
 
+func sigKey*(signature: ConsensusSignature): ValidatorSig =
+  ## Caches are keyed by BLS-sized signatures; PQ-DAS blocks use BLS bytes when
+  ## 96 bytes long, or a digest of their XMSS/other signature bytes.
+  var res: ValidatorSig
+  if signature.len == sizeof(res.blob):
+    for i in 0 ..< sizeof(res.blob):
+      res.blob[i] = signature[i]
+  elif signature.len > 0:
+    res.blob[0 ..< 32] = eth2digest(signature.asSeq()).data
+  res
+
 proc remove*(quarantine: var Quarantine, signedBlock: ForkySignedBeaconBlock) =
   quarantine.orphans.del((signedBlock.root, signedBlock.signature.sigKey))
   quarantine.missing.del(signedBlock.root)
@@ -400,7 +411,8 @@ proc addSidecarless(
     quarantine: var Quarantine, finalizedSlot: Opt[Slot],
     signedBlock: deneb.SignedBeaconBlock | electra.SignedBeaconBlock |
                  fulu.SignedBeaconBlock | gloas.SignedBeaconBlock |
-                 heze.SignedBeaconBlock | izar.SignedBeaconBlock
+                 heze.SignedBeaconBlock | izar.SignedBeaconBlock |
+                 pq_das.SignedBeaconBlock
 ): bool =
   if finalizedSlot.isSome():
     if signedBlock.message.isUnviableFork(finalizedSlot.get()):
@@ -420,7 +432,8 @@ proc addSidecarless*(
   quarantine: var Quarantine, finalizedSlot: Slot,
   signedBlock: deneb.SignedBeaconBlock | electra.SignedBeaconBlock |
                fulu.SignedBeaconBlock | gloas.SignedBeaconBlock |
-               heze.SignedBeaconBlock | izar.SignedBeaconBlock
+               heze.SignedBeaconBlock | izar.SignedBeaconBlock |
+               pq_das.SignedBeaconBlock
 ): bool =
   quarantine.addSidecarless(Opt.some(finalizedSlot), signedBlock)
 
@@ -428,7 +441,8 @@ proc addSidecarless*(
   quarantine: var Quarantine,
   signedBlock: deneb.SignedBeaconBlock | electra.SignedBeaconBlock |
                fulu.SignedBeaconBlock | gloas.SignedBeaconBlock |
-               heze.SignedBeaconBlock | izar.SignedBeaconBlock
+               heze.SignedBeaconBlock | izar.SignedBeaconBlock |
+               pq_das.SignedBeaconBlock
 ) =
   discard quarantine.addSidecarless(Opt.none(Slot), signedBlock)
 

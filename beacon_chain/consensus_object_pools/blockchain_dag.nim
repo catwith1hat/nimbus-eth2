@@ -153,6 +153,11 @@ proc updateValidatorKeys*(
   # data (but no earlier than that the whole block as been validated)
   dag.db.updateImmutableValidators(validators, afterCapella)
 
+proc updateValidatorKeys*(
+    dag: ChainDAGRef, validators: openArray[PqDasValidator],
+    afterCapella: static bool) =
+  dag.db.updateImmutableValidators(validators, afterCapella)
+
 proc updateFinalizedBlocks*(db: BeaconChainDB, newFinalized: openArray[BlockId]) =
   if db.db.readOnly: return # TODO abstraction leak - where to put this?
 
@@ -214,6 +219,11 @@ func updatePqValidatorKeys*(
         dag.pqValidatorKeys.setLen(0)
       for i in dag.pqValidatorKeys.len ..< forkyState.data.validators.len:
         dag.pqValidatorKeys.add forkyState.data.validators.item(i).pubkey
+    elif consensusFork == ConsensusFork.PqDas:
+      if reload:
+        dag.pqValidatorKeys.setLen(0)
+      for i in dag.pqValidatorKeys.len ..< forkyState.data.validators.len:
+        dag.pqValidatorKeys.add forkyState.data.validators.item(i).pq_pubkey
 
 template is_merge_transition_complete*(
     stateParam: ForkedHashedBeaconState): bool =
@@ -337,8 +347,11 @@ proc getForkedBlock*(db: BeaconChainDB, root: Eth2Digest):
     Opt[ForkedTrustedSignedBeaconBlock] =
   # When we only have a digest, we don't know which fork it's from so we try
   # them one by one - this should be used sparingly
-  static: doAssert high(ConsensusFork) == ConsensusFork.Izar
-  if   (let blck = db.getBlock(root, izar.TrustedSignedBeaconBlock);
+  static: doAssert high(ConsensusFork) == ConsensusFork.PqDas
+  if   (let blck = db.getBlock(root, pq_das.TrustedSignedBeaconBlock);
+      blck.isSome()):
+    ok(ForkedTrustedSignedBeaconBlock.init(blck.get()))
+  elif (let blck = db.getBlock(root, izar.TrustedSignedBeaconBlock);
       blck.isSome()):
     ok(ForkedTrustedSignedBeaconBlock.init(blck.get()))
   elif (let blck = db.getBlock(root, heze.TrustedSignedBeaconBlock);
@@ -1533,6 +1546,7 @@ proc init*(
       of ConsensusFork.Electra:   electraFork(cfg)
       of ConsensusFork.Fulu:      fuluFork(cfg)
       of ConsensusFork.Gloas:     gloasFork(cfg)
+      of ConsensusFork.PqDas:       pqDasFork(cfg)
       of ConsensusFork.Izar:        izarFork(cfg)
       of ConsensusFork.Heze:      hezeFork(cfg)
     stateFork = dag.headState.fork
@@ -1708,6 +1722,9 @@ proc init*(
   withState(dag.headState):
     when consensusFork == ConsensusFork.Izar:
       dag.updatePqValidatorKeys(dag.headState)
+    elif consensusFork == ConsensusFork.PqDas:
+      dag.updateValidatorKeys(forkyState.data.validators.asSeq, true)
+      dag.updatePqValidatorKeys(dag.headState)
     else:
       dag.updateValidatorKeys(
         forkyState.data.validators.asSeq,
@@ -1762,7 +1779,9 @@ func getEpochRef*(
     # with the keys that the upgrade gives on top of the head
     if dag.pqValidatorKeys.len == 0:
       dag.updatePqValidatorKeys(state)
-    elif dag.headState.kind < ConsensusFork.Izar and
+    elif (dag.headState.kind < ConsensusFork.Izar or
+          (dag.headState.kind != state.kind and
+            state.kind == ConsensusFork.PqDas)) and
         not dag.head.isNil and bid == dag.head.bid:
       dag.updatePqValidatorKeys(state, reload = true)
 
@@ -1855,7 +1874,23 @@ proc computeRandaoMix(
     bdata: ForkedTrustedSignedBeaconBlock): Opt[Eth2Digest] =
   ## Compute the requested RANDAO mix for `bdata` without `state`, if possible.
   withBlck(bdata):
-    when consensusFork == ConsensusFork.Izar:
+    when consensusFork == ConsensusFork.PqDas:
+      template bdata: auto = forkyBlck.message
+      if bdata.slot > GENESIS_SLOT:
+        if bdata.body.randao_reveal.len == VRF_PROOF_SIZE:
+          let proof = bdata.body.randao_reveal.toVrfProof().valueOr:
+            return Opt.none(Eth2Digest)
+          return ok compute_pq_das_randao_mix(
+            bdata.body.signed_execution_payload_bid.message.prev_randao,
+            proof)
+        else:
+          let blsSig = bdata.body.randao_reveal.toValidatorSig().valueOr:
+            return Opt.none(Eth2Digest)
+          var mix = eth2digest(blsSig.toRaw())
+          mix.data.mxor(
+            bdata.body.signed_execution_payload_bid.message.prev_randao.data)
+          return ok mix
+    elif consensusFork == ConsensusFork.Izar:
       # [Modified in Izar] The mix is hashed, not xored, with the VRF leaf
       template bdata: auto = forkyBlck.message
       if bdata.slot > GENESIS_SLOT:
@@ -1899,7 +1934,14 @@ proc computeRandaoMix*(
     while bid.slot > ancestorSlot:
       let bdata = ? dag.getForkedBlock(bid)
       withBlck(bdata):  # See `process_randao` / `process_randao_mixes_reset`
-        when consensusFork == ConsensusFork.Izar:
+        when consensusFork == ConsensusFork.PqDas:
+          if forkyBlck.message.body.randao_reveal.len == VRF_PROOF_SIZE:
+            # PQ mixes are hashed and cannot be unwound
+            return err()
+          let blsSig = forkyBlck.message.body.randao_reveal.toValidatorSig().valueOr:
+            return err()
+          mix.data.mxor eth2digest(blsSig.toRaw()).data
+        elif consensusFork == ConsensusFork.Izar:
           # PQ mixes are hashed and cannot be unwound
           return err()
         else:
@@ -1911,7 +1953,13 @@ proc computeRandaoMix*(
   # Mix in RANDAO from `bid`
   if ancestorSlot < bid.slot:
     withBlck(bdata):
-      when consensusFork == ConsensusFork.Izar:
+      when consensusFork == ConsensusFork.PqDas:
+        if forkyBlck.message.body.randao_reveal.len == VRF_PROOF_SIZE:
+          return Opt.none(Eth2Digest)
+        let blsSig = forkyBlck.message.body.randao_reveal.toValidatorSig().valueOr:
+          return Opt.none(Eth2Digest)
+        mix = eth2digest(blsSig.toRaw())
+      elif consensusFork == ConsensusFork.Izar:
         return Opt.none(Eth2Digest)
       else:
         mix = eth2digest(forkyBlck.message.body.randao_reveal.toRaw())
@@ -3246,10 +3294,12 @@ template withLookaheadState(
     withState(state):
       when consensusFork >= ConsensusFork.Fulu:
         let stateEpoch {.inject.} = forkyState.data.get_current_epoch()
-        # The Izar upgrade draws the lookahead and the PTCs anew: a state before
-        # it does not hold those of the epochs after it
-        if (consensusFork >= ConsensusFork.Izar or
-              dag.cfg.consensusForkAtEpoch(epoch) < ConsensusFork.Izar) and
+        # The Izar and PQ-DAS upgrades draw the lookahead and the PTCs anew:
+        # a state before them does not hold those of the epochs after them
+        if ((consensusFork == ConsensusFork.Izar or
+              dag.cfg.consensusForkAtEpoch(epoch) != ConsensusFork.Izar) and
+            (consensusFork == ConsensusFork.PqDas or
+              dag.cfg.consensusForkAtEpoch(epoch) != ConsensusFork.PqDas)) and
             epoch >= stateEpoch and epoch <= stateEpoch + MIN_SEED_LOOKAHEAD and
             forkyState.get_proposer_dependent_root(epoch) == dependent_root:
           body

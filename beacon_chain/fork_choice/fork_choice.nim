@@ -49,7 +49,8 @@ func find_head(
     self: var ForkChoiceBackend,
     current_slot: Slot,
     checkpoints: Checkpoints,
-    proposerBoostRoot: Eth2Digest): FcResult[tuple[root: Eth2Digest, full: bool]]
+    proposerBoostRoot: Eth2Digest,
+    committees_per_slot = 1'u64): FcResult[tuple[root: Eth2Digest, full: bool]]
 
 # Fork choice routines
 # ----------------------------------------------------------------------
@@ -529,7 +530,8 @@ proc process_block*(
 
   # [Modified in Izar] Blocks no longer carry payload attestations
   when typeof(blck).kind >= ConsensusFork.Gloas and
-      typeof(blck).kind != ConsensusFork.Izar:
+      typeof(blck).kind != ConsensusFork.Izar and
+      typeof(blck).kind != ConsensusFork.PqDas:
     for pa in blck.body.payload_attestations:
       if pa.data.slot + 1 < slot:
         continue
@@ -611,7 +613,8 @@ func find_head(
     self: var ForkChoiceBackend,
     current_slot: Slot,
     checkpoints: Checkpoints,
-    proposerBoostRoot: Eth2Digest
+    proposerBoostRoot: Eth2Digest,
+    committees_per_slot = 1'u64
   ): FcResult[tuple[root: Eth2Digest, full: bool]] =
   ## Returns the new blockchain head
 
@@ -659,7 +662,8 @@ func find_head(
       finalized: checkpoints.finalized),
     checkpoints.justified.unslashed_active_balance,
     proposerBoostRoot,
-    emptyPreferredRoot)
+    emptyPreferredRoot,
+    committees_per_slot)
   self.balances = checkpoints.justified.balances
 
   # Find the best block
@@ -687,7 +691,23 @@ proc get_head*(
       ZERO_HASH
     else:
       self.checkpoints.proposer_boost_root
-  self.backend.find_head(current_slot, self.checkpoints, boostRoot)
+  let committees_per_slot =
+    if current_slot.epoch >= dag.cfg.PQ_DAS_FORK_EPOCH:
+      let activeCount =
+        block:
+          let shuf = dag.getShufflingRef(dag.head, current_slot.epoch, false)
+          if shuf.isSome:
+            count_active_validators(shuf.get)
+          else:
+            self.checkpoints.justified.balances.lenu64
+      clamp(
+        (activeCount + TARGET_AUDITED_ATTESTERS_PER_EPOCH - 1'u64) div
+          TARGET_AUDITED_ATTESTERS_PER_EPOCH,
+        1'u64, MAX_COMMITTEES_PER_SLOT_PQ_DAS)
+    else:
+      1'u64
+  self.backend.find_head(
+    current_slot, self.checkpoints, boostRoot, committees_per_slot)
 
 proc advance_fcr(
     self: var ForkChoice, dag: ChainDAGRef, blckRef: BlockRef,

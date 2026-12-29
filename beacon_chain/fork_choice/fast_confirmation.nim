@@ -706,7 +706,8 @@ func all_current_target_descendants*(
       while not result.containsOrIncl(blck.root):
         blck = blck.parent
 
-func get_current_target_info*[T: Validator | PqValidator | ForkChoiceBalance](
+func get_current_target_info*[
+    T: Validator | PqValidator | PqDasValidator | ForkChoiceBalance](
     self: ForkChoiceBackend, roots: HashSet[Eth2Digest],
     shufflingRef: ShufflingRef, validators: seq[T],
     current_slot: Slot): CurrentTargetInfo =

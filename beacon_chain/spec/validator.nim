@@ -177,9 +177,23 @@ func get_committee_count_per_slot*(state: ForkyBeaconState,
                                    epoch: Epoch,
                                    cache: var StateCache): uint64 =
   ## Return the number of committees at ``slot``.
-  let
-    active_validator_count = count_active_validators(state, epoch, cache)
-  get_committee_count_per_slot(active_validator_count)
+  let active_validator_count = count_active_validators(state, epoch, cache)
+  when state is pq_das.BeaconState:
+    let groups =
+      (active_validator_count + TARGET_AUDITED_ATTESTERS_PER_EPOCH - 1'u64) div
+        TARGET_AUDITED_ATTESTERS_PER_EPOCH
+    clamp(groups, 1'u64, MAX_COMMITTEES_PER_SLOT_PQ_DAS)
+  else:
+    get_committee_count_per_slot(active_validator_count)
+
+func get_max_ffg_round_epochs*(
+    state: pq_das.BeaconState, cache: var StateCache): uint64 =
+  ## Maximum epochs before an FFG round times out: 1 when S == 1, else 3 * S.
+  let s = get_committee_count_per_slot(state, state.slot.epoch(), cache)
+  if s == 1'u64:
+    1'u64
+  else:
+    FFG_ROUND_TIMEOUT_MULTIPLIER * s
 
 func get_committee_count_per_slot*(state: ForkedHashedBeaconState,
                                    epoch: Epoch,
@@ -266,6 +280,60 @@ func get_beacon_committee*(
       index.uint64,
     committees_per_slot * SLOTS_PER_EPOCH
   )
+
+iterator get_beacon_committee*(
+    state: pq_das.BeaconState, slot: Slot, index: uint64,
+    cache: var StateCache): (int, ValidatorIndex) =
+  ## PQ-DAS committee iterator supporting indices up to
+  ## ``MAX_COMMITTEES_PER_SLOT_PQ_DAS`` (256), avoiding ``CommitteeIndex``'s
+  ## 64-committee cap.
+  let
+    epoch = epoch(slot)
+    committees_per_slot = get_committee_count_per_slot(state, epoch, cache)
+  for index_in_committee, idx in compute_committee(
+    cache.get_shuffled_active_validator_indices(state, epoch),
+    (slot mod SLOTS_PER_EPOCH) * committees_per_slot + index,
+    committees_per_slot * SLOTS_PER_EPOCH
+  ):
+    yield (index_in_committee, idx)
+
+func get_beacon_committee*(
+    state: pq_das.BeaconState, slot: Slot, index: uint64,
+    cache: var StateCache): seq[ValidatorIndex] =
+  let
+    epoch = epoch(slot)
+    committees_per_slot = get_committee_count_per_slot(state, epoch, cache)
+  compute_committee(
+    cache.get_shuffled_active_validator_indices(state, epoch),
+    (slot mod SLOTS_PER_EPOCH) * committees_per_slot + index,
+    committees_per_slot * SLOTS_PER_EPOCH
+  )
+
+func get_beacon_committee_len*(
+    state: pq_das.BeaconState, slot: Slot, index: uint64,
+    cache: var StateCache): uint64 =
+  let
+    epoch = epoch(slot)
+    committees_per_slot = get_committee_count_per_slot(state, epoch, cache)
+  compute_committee_len(
+    count_active_validators(state, epoch, cache),
+    (slot mod SLOTS_PER_EPOCH) * committees_per_slot + index,
+    committees_per_slot * SLOTS_PER_EPOCH
+  )
+
+func get_committee_indices*(bits: pq_das.CommitteeBits): seq[uint64] =
+  for index, b in bits:
+    if b:
+      result.add uint64(index)
+
+func get_committee_index_one*(bits: pq_das.CommitteeBits): Opt[uint64] =
+  var res = Opt.none(uint64)
+  for index, b in bits:
+    if b:
+      if res.isSome():
+        return Opt.none(uint64)
+      res = Opt.some(uint64(index))
+  res
 
 func get_beacon_committee*(
     state: ForkedHashedBeaconState, slot: Slot, index: CommitteeIndex,
@@ -397,7 +465,7 @@ template compute_proposer_index(
 # https://github.com/ethereum/consensus-specs/blob/v1.5.0-beta.4/specs/electra/beacon-chain.md#modified-compute_proposer_index
 template compute_proposer_index(
     state: electra.BeaconState | fulu.BeaconState | gloas.BeaconState |
-           heze.BeaconState | izar.BeaconState,
+           heze.BeaconState | izar.BeaconState | pq_das.BeaconState,
     indices: openArray[ValidatorIndex], seed: Eth2Digest,
     unshuffleTransform: untyped): Opt[ValidatorIndex] =
   ## Return from ``indices`` a random index sampled by effective balance.
@@ -468,7 +536,8 @@ func compute_proposer_indices*(
 
 # https://github.com/ethereum/consensus-specs/blob/v1.7.0-alpha.12/specs/gloas/beacon-chain.md#new-compute_balance_weighted_selection
 iterator compute_balance_weighted_selection*(
-    state: gloas.BeaconState | heze.BeaconState | izar.BeaconState,
+    state: gloas.BeaconState | heze.BeaconState | izar.BeaconState |
+           pq_das.BeaconState,
     indices: seq[ValidatorIndex], seed: Eth2Digest, size: uint64,
     shuffle_indices: bool): ValidatorIndex =
   ## Return ``size`` indices sampled by effective balance, using ``indices``
@@ -514,7 +583,8 @@ iterator compute_balance_weighted_selection*(
 
 # https://github.com/ethereum/consensus-specs/blob/v1.6.0-alpha.6/specs/gloas/beacon-chain.md#modified-compute_proposer_indices
 func compute_proposer_indices*(
-    state: gloas.BeaconState | heze.BeaconState | izar.BeaconState,
+    state: gloas.BeaconState | heze.BeaconState | izar.BeaconState |
+           pq_das.BeaconState,
     epoch: Epoch, seed: Eth2Digest,
     indices: seq[ValidatorIndex]
 ): seq[ValidatorIndex] =
@@ -572,7 +642,7 @@ func get_beacon_proposer_index*(
 # https://github.com/ethereum/consensus-specs/blob/v1.7.0-alpha.12/specs/gloas/beacon-chain.md#modified-get_beacon_proposer_indices
 func get_beacon_proposer_indices*(
     state: electra.BeaconState | fulu.BeaconState | gloas.BeaconState |
-           heze.BeaconState | izar.BeaconState,
+           heze.BeaconState | izar.BeaconState | pq_das.BeaconState,
     epoch: Epoch): seq[Opt[ValidatorIndex]] =
   ## Return the proposer indices for the given `epoch`.
   let seed = get_seed(state, epoch, DOMAIN_BEACON_PROPOSER)
@@ -843,6 +913,42 @@ iterator compute_subscribed_subnets*(
     yield compute_subscribed_subnet(
       node_id, epoch, index,
       nodeOffset, epochsPerSubnetSubscription, isPq)
+
+func compute_subnet_for_attestation_pq_das*(
+    committees_per_slot: uint64, slot: Slot, committee_index: uint64): uint64 =
+  ## Map ``(slot, committee_index)`` onto ``0 ..< PQ_DAS_SUBNET_COUNT`` (128).
+  let
+    slots_since_epoch_start = slot.uint64 mod SLOTS_PER_EPOCH
+    committees_since_epoch_start = committees_per_slot * slots_since_epoch_start
+  (committees_since_epoch_start + committee_index) mod PQ_DAS_SUBNET_COUNT
+
+func compute_subscribed_subnet_pq_das*(
+    node_id: UInt256, epoch: Epoch, index: uint64,
+    nodeOffset: uint64,
+    epochsPerSubnetSubscription: uint64): uint64 =
+  static:
+    doAssert sizeof(UInt256) * 8 == NODE_ID_BITS
+  let
+    prefixBits = ATTESTATION_SUBNET_PREFIX_BITS_PQ_DAS
+    node_id_prefix =
+      truncate(node_id shr (NODE_ID_BITS - prefixBits.int), uint64)
+    permutation_seed = eth2digest(uint_to_bytes(
+      uint64((epoch + nodeOffset) div epochsPerSubnetSubscription)))
+    permutated_prefix = compute_shuffled_index(
+      node_id_prefix,
+      1'u64 shl prefixBits,
+      permutation_seed)
+  (permutated_prefix + index) mod PQ_DAS_SUBNET_COUNT
+
+iterator compute_subscribed_subnets_pq_das*(
+    node_id: UInt256, epoch: Epoch,
+    nodeOffset: uint64,
+    epochsPerSubnetSubscription: uint64,
+    subnetsPerNode: uint64): uint64 =
+  for index in 0'u64 ..< subnetsPerNode:
+    yield compute_subscribed_subnet_pq_das(
+      node_id, epoch, index,
+      nodeOffset, epochsPerSubnetSubscription)
 
 iterator get_committee_indices*(
     bits: AttestationCommitteeBits | izar.CommitteeBits): CommitteeIndex =

@@ -84,7 +84,9 @@ type
     gloas.SignedExecutionPayloadEnvelopeContents |
     izar.SignedBeaconBlock |
     PqSignedExecutionPayloadEnvelope |
-    PqSignedExecutionPayloadEnvelopeContents
+    PqSignedExecutionPayloadEnvelopeContents |
+    pq_das.SignedBeaconBlock |
+    PqDasSignedExecutionPayloadEnvelope
 
   EncodeArrays* =
     seq[phase0.Attestation] |
@@ -104,7 +106,12 @@ type
     seq[RestBeaconCommitteeSelection] |
     seq[RestSyncCommitteeSelection] |
     seq[SignedProposerPreferences] |
-    seq[PqSingleAttestation]
+    seq[PqSingleAttestation] |
+    seq[PqDasSingleAttestation] |
+    seq[RestPqDasSingleAttestationSubmission] |
+    seq[RestPqDasSingleAttestationSubmissionSsz] |
+    seq[PqDasPayloadAttestationMessage] |
+    seq[PqDasSignedProposerPreferences]
 
   EncodeOctetArrays* =
     seq[PqPayloadAttestationMessage] |
@@ -171,7 +178,8 @@ type
                     fulu_mev.BlindedBeaconBlock |
                     gloas.BeaconBlock | heze.BeaconBlock |
                     GloasProducedBlockContents | HezeProducedBlockContents |
-                    izar.BeaconBlock | PqProducedBlockContents
+                    izar.BeaconBlock | PqProducedBlockContents |
+                    pq_das.BeaconBlock | PqDasProducedBlockContents
 
 func ethHeaders(
     consensusFork: ConsensusFork,

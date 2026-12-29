@@ -187,6 +187,26 @@ proc registerAttestation*(
   registerAttestation(db.db_v2, Opt.some(index), validator,
       source, target, attestation_signing_root)
 
+proc checkSlashablePqDasAttestation*(
+       db: SlashingProtectionDB,
+       index: ValidatorIndex,
+       validator: ValidatorPubKey,
+       attEpoch, source, target: Epoch,
+       dataRoot, ffgRoot: Eth2Digest): Result[void, BadVote] =
+  checkSlashablePqDasAttestation(
+    db.db_v2, Opt.some(index), validator, attEpoch, source, target,
+    dataRoot, ffgRoot)
+
+proc registerPqDasAttestation*(
+       db: SlashingProtectionDB,
+       index: ValidatorIndex,
+       validator: ValidatorPubKey,
+       attEpoch, source, target: Epoch,
+       dataRoot, ffgRoot, signingRoot: Eth2Digest): Result[void, BadVote] =
+  registerPqDasAttestation(
+    db.db_v2, Opt.some(index), validator, attEpoch, source, target,
+    dataRoot, ffgRoot, signingRoot)
+
 template withContext*(db: SlashingProtectionDB, body: untyped): untyped =
   ## Perform multiple slashing database operations within a single database
   ## context

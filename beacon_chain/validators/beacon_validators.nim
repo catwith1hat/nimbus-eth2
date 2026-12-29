@@ -88,8 +88,21 @@ func getValidator*(validators: auto,
     # it might be that the deposit for this validator has not yet been processed
     Opt.none ValidatorAndIndex
   else:
-    Opt.some ValidatorAndIndex(index: ValidatorIndex(idx),
-                               validator: validators[idx])
+    let val =
+      when typeof(validators[idx]) is PqDasValidator:
+        let v = validators[idx]
+        Validator(
+          pubkeyData: v.pubkeyData,
+          withdrawal_credentials: v.withdrawal_credentials,
+          effective_balance: v.effective_balance,
+          slashed: v.slashed,
+          activation_eligibility_epoch: v.activation_eligibility_epoch,
+          activation_epoch: v.activation_epoch,
+          exit_epoch: v.exit_epoch,
+          withdrawable_epoch: v.withdrawable_epoch)
+      else:
+        validators[idx]
+    Opt.some ValidatorAndIndex(index: ValidatorIndex(idx), validator: val)
 
 func blockConsensusValue(r: BlockRewards): UInt256 {.noinit.} =
   # Returns value of `block-consensus-value` in Wei units.
@@ -143,7 +156,8 @@ proc fetchXmssTreeCaches(node: BeaconNode): Future[XmssTreeCaches] {.
   ## out: its trees are hashed instead. Learns the ranges of the PQ keys of the
   ## network first, without which no key can be derived.
   var res: XmssTreeCaches
-  if node.dag.cfg.IZAR_FORK_EPOCH == FAR_FUTURE_EPOCH:
+  if node.dag.cfg.IZAR_FORK_EPOCH == FAR_FUTURE_EPOCH and
+      node.dag.cfg.PQ_DAS_FORK_EPOCH == FAR_FUTURE_EPOCH:
     return res
   let files = pqKeyFiles(node.config.xmssCacheUrl, node.config.pqVrfCacheUrl())
   if node.attachedValidators[].pqKeyRanges.isNone:
@@ -182,7 +196,8 @@ proc attachPqValidators*(node: BeaconNode, xmssCaches: XmssTreeCaches) =
   ## Derive the PQ keys of local validators and find their indices in a PQ
   ## head state by XMSS public key. ``xmssCaches`` spares hashing their
   ## trees, see `fetchXmssTreeCaches`.
-  if node.dag.cfg.IZAR_FORK_EPOCH == FAR_FUTURE_EPOCH:
+  if node.dag.cfg.IZAR_FORK_EPOCH == FAR_FUTURE_EPOCH and
+      node.dag.cfg.PQ_DAS_FORK_EPOCH == FAR_FUTURE_EPOCH:
     return
   node.attachedValidators[].initPqKeys(xmssCaches)
   node.attachedValidators[].savePqTreeCache()
@@ -256,7 +271,8 @@ proc addValidators*(node: BeaconNode) {.async: (raises: [CancelledError]).} =
                                                  gasLimit)
     node.attachedValidators[].updateValidator(v, data)
 
-  if node.dag.cfg.IZAR_FORK_EPOCH != FAR_FUTURE_EPOCH:
+  if node.dag.cfg.IZAR_FORK_EPOCH != FAR_FUTURE_EPOCH or
+      node.dag.cfg.PQ_DAS_FORK_EPOCH != FAR_FUTURE_EPOCH:
     node.attachedValidators[].assignPqAccountSeeds()
   node.attachPqValidators(await node.fetchXmssTreeCaches())
 
@@ -1084,6 +1100,202 @@ proc proposePqEnvelope(
   notice "Payload Envelope proposed",
     blockRoot = shortLog(signedBlock.root), validator = shortLog(validator)
 
+type
+  PqDasBlockBuild* = object
+    blck*: pq_das.BeaconBlock
+    rewards*: BlockRewards
+    eps*: gloas.ExecutionPayloadForSigning
+    executionRequests*: pq_das.ExecutionRequests
+
+func consensusValue*(build: PqDasBlockBuild): UInt256 =
+  blockConsensusValue(build.rewards)
+
+proc buildPqDasBlock*(
+    node: BeaconNode, head: BlockRef, shouldExtendPayload: bool, slot: Slot,
+    validator_index: ValidatorIndex, validator_pubkey: ValidatorPubKey,
+    randao_reveal: RandaoReveal, graffiti: GraffitiBytes
+): Future[Result[PqDasBlockBuild, string]] {.
+    async: (raises: [CancelledError]).} =
+  let
+    cache = new StateCache
+    state = node.dag.getProposalState(head, slot, cache[]).valueOr:
+      return err("Proposal state is not available")
+  template pqState: untyped = state[].pqDasData
+  let shouldExtendPayload =
+    shouldExtendPayload and
+    not pqState.data.latest_execution_payload_bid.block_hash.isZero
+  let parentExecutionRequests =
+    if shouldExtendPayload:
+      let
+        parentId = state[].latest_block_id
+        requests =
+          if parentId.slot == GENESIS_SLOT:
+            default(pq_das.ExecutionRequests)
+          else:
+            node.getParentExecutionRequests(ConsensusFork.PqDas, parentId).valueOr:
+              return err("Proposal parent payload is missing")
+      apply_parent_execution_payload(
+          node.dag.cfg, pqState.data, requests, cache[]).isOkOr:
+        return err("Proposal failed to apply parent payload")
+      requests
+    else:
+      default(pq_das.ExecutionRequests)
+
+  let
+    (eps, executionRequests) = (await node.getPqDasExecutionPayload(
+        head, pqState, validator_index, validator_pubkey,
+        shouldExtendPayload)).valueOr:
+      return err("Engine payload is not available")
+    bid = makePqDasSelfBuildBid(
+      eps, executionRequests, pqState.latest_block_root, slot)
+    validatorChanges =
+      node.validatorChangePool[].getPqDasBeaconBlockValidatorChanges(
+        node.dag.cfg, pqState.data)
+    auditSeed = get_proposer_audit_seed(
+      pqState.data, validator_index,
+      pq_das.BeaconBlockBody(randao_reveal: randao_reveal))
+    attestations = node.pqDasAttestationPool[].getAttestationsForBlock(
+      node.dag.cfg, pqState.data, head.slot, auditSeed,
+      validatorChanges.attester_slashings, cache[])
+    verificationFlags =
+      if shouldExtendPayload: {skipApplyParentExecutionPayload} else: {}
+    blck = makeBeaconBlockWithRewards(
+        node.dag.cfg, pqState, cache[], validator_index, randao_reveal,
+        pqState.data.eth1_data, graffiti, attestations, default(seq[Deposit]),
+        validatorChanges, bid, parentExecutionRequests,
+        verificationFlags).valueOr:
+      return err("Cannot create PQ-DAS block for proposal: " & $error)
+
+  ok(PqDasBlockBuild(
+    blck: blck.blck, rewards: blck.rewards, eps: eps,
+    executionRequests: executionRequests))
+
+proc proposePqDasEnvelope(
+    node: BeaconNode, validator: AttachedValidator, isPq: bool,
+    signedBlock: pq_das.SignedBeaconBlock,
+    envelope: PqDasExecutionPayloadEnvelope,
+    sidecarsOpt: Opt[gloas.DataColumnSidecars]
+) {.async: (raises: [CancelledError]).} =
+  let
+    slot = signedBlock.message.slot
+    broadcastAt = Moment.now() + PqEnvelopeBroadcastDelay
+    sigRes =
+      if isPq:
+        let xres = await validator.getPqExecutionPayloadEnvelopeSignature(
+          node.dag.forkAtEpoch(slot.epoch), node.dag.genesis_validators_root,
+          slot, envelope)
+        if xres.isOk():
+          Result[ConsensusSignature, string].ok(toConsensusSignature(xres.get()))
+        else:
+          Result[ConsensusSignature, string].err(xres.error())
+      else:
+        let bres = await validator.getExecutionPayloadEnvelopeSignature(
+          node.dag.forkAtEpoch(slot.epoch), node.dag.genesis_validators_root,
+          slot, envelope)
+        if bres.isOk():
+          Result[ConsensusSignature, string].ok(toConsensusSignature(bres.get()))
+        else:
+          Result[ConsensusSignature, string].err(bres.error())
+  if sigRes.isErr():
+    error "Failed to sign PQ-DAS execution payload envelope",
+      slot, validator = shortLog(validator), err = sigRes.error()
+    return
+  let
+    signedEnvelope = PqDasSignedExecutionPayloadEnvelope(
+      message: envelope, signature: sigRes.get())
+    remaining = broadcastAt - Moment.now()
+  if remaining > ZeroDuration:
+    await sleepAsync(remaining)
+  (await node.router.routeExecutionPayloadEnvelope(
+      signedBlock, signedEnvelope, sidecarsOpt, local = true)).isOkOr:
+    warn "Failed to route PQ-DAS execution payload envelope",
+      slot, blockRoot = shortLog(signedBlock.root), err = error
+    return
+  notice "PQ-DAS Payload Envelope proposed",
+    blockRoot = shortLog(signedBlock.root), validator = shortLog(validator)
+
+proc proposeBlockPqDas(
+    node: BeaconNode, validator: AttachedValidator,
+    head: BlockRef, shouldExtendPayload: bool, slot: Slot
+): Future[BlockRef] {.async: (raises: [CancelledError]).} =
+  let
+    validator_index = validator.index.expect("index set for proposer")
+    fork = node.dag.forkAtEpoch(slot.epoch)
+    genesis_validators_root = node.dag.genesis_validators_root
+    isPq =
+      withState(node.dag.headState):
+        when consensusFork == ConsensusFork.PqDas:
+          validator_index.uint64 < forkyState.data.validators.lenu64 and
+            is_pq_validator(
+              forkyState.data.validators.item(validator_index.uint64),
+              slot.epoch)
+        else:
+          false
+    randao_reveal =
+      if isPq:
+        let proof = validator.getVrfProof(slot).valueOr:
+          warn "Unable to generate VRF proof",
+            validator = shortLog(validator), error_msg = error
+          beacon_block_production_errors.inc()
+          return head
+        toRandaoReveal(proof)
+      else:
+        let blsSig = (await validator.getEpochSignature(
+            fork, genesis_validators_root, slot.epoch)).valueOr:
+          warn "Unable to generate BLS RANDAO reveal",
+            validator = shortLog(validator), error_msg = error
+          beacon_block_production_errors.inc()
+          return head
+        toRandaoReveal(blsSig)
+    build = (await node.buildPqDasBlock(
+        head, shouldExtendPayload, slot, validator_index, validator.pubkey,
+        randao_reveal, node.getGraffitiBytes(validator))).valueOr:
+      warn "Failed to build PQ-DAS block", slot, err = error
+      beacon_block_production_errors.inc()
+      return head
+    blockRoot = node.registerBlock(
+        validator, validator_index, build.blck).valueOr:
+      beacon_block_production_errors.inc()
+      return head
+    sigRes =
+      if isPq:
+        let xres = await validator.getPqBlockSignature(
+          fork, genesis_validators_root, slot, blockRoot)
+        if xres.isOk():
+          Result[ConsensusSignature, string].ok(toConsensusSignature(xres.get()))
+        else:
+          Result[ConsensusSignature, string].err(xres.error())
+      else:
+        let bres = await validator.getBlockSignature(
+          fork, genesis_validators_root, blockRoot, build.blck)
+        if bres.isOk():
+          Result[ConsensusSignature, string].ok(toConsensusSignature(bres.get()))
+        else:
+          Result[ConsensusSignature, string].err(bres.error())
+  if sigRes.isErr():
+    warn "Could not get PQ-DAS block proposal signature",
+      validator = shortLog(validator), err = sigRes.error()
+    beacon_block_production_errors.inc()
+    return head
+  let
+    signedBlock = pq_das.SignedBeaconBlock(
+      message: build.blck, signature: sigRes.get(), root: blockRoot)
+    sidecarsOpt = Opt.some(signedBlock.assemble_data_column_sidecars(
+      build.eps.blobsBundle.blobs.mapIt(kzg.KzgBlob(bytes: it)),
+      build.eps.blobsBundle.proofs.mapIt(kzg.KzgProof(it)),
+      supernodeMap))
+    newBlockRef = (await node.router.routeSignedBeaconBlock(
+        signedBlock, checkValidator = false)).valueOr:
+      beacon_block_production_errors.inc()
+      return head
+  if newBlockRef.isNone():
+    return head
+  let envelope = makePqDasExecutionPayloadEnvelope(
+    build.eps, build.executionRequests, blockRoot, build.blck.parent_root)
+  asyncSpawn node.proposePqDasEnvelope(
+    validator, isPq, signedBlock, envelope, sidecarsOpt)
+  newBlockRef.get()
+
 proc proposeBlockPq(
     node: BeaconNode, validator: AttachedValidator,
     head: BlockRef, shouldExtendPayload: bool, slot: Slot
@@ -1191,6 +1403,8 @@ proc proposeBlock(
   withConsensusFork(node.dag.cfg.consensusForkAtEpoch(slot.epoch)):
     when consensusFork == ConsensusFork.Izar:
       raiseAssert "PQ proposals use `proposeBlockPq`"
+    elif consensusFork == ConsensusFork.PqDas:
+      await node.proposeBlockPqDas(validator, head, shouldExtendPayload, slot)
     elif consensusFork >= ConsensusFork.Fulu:
       await node.proposeBlockAux(
         consensusFork, validator, head, shouldExtendPayload,
@@ -1198,6 +1412,47 @@ proc proposeBlock(
     else:
       warn "Block proposals for fork no longer supported", consensusFork
       head
+
+proc createAndSendPqDasAttestation(
+    node: BeaconNode, fork: Fork, genesis_validators_root: Eth2Digest,
+    validator: AttachedValidator, validator_index: ValidatorIndex,
+    committee_index: uint64, subnet_id: uint64,
+    data: AttestationData) {.async: (raises: [CancelledError]).} =
+  let isPq =
+    withState(node.dag.headState):
+      when consensusFork == ConsensusFork.PqDas:
+        validator_index.uint64 < forkyState.data.validators.lenu64 and
+          is_pq_validator(
+            forkyState.data.validators.item(validator_index.uint64),
+            data.slot.epoch)
+      else:
+        false
+  let sigRes =
+    if isPq:
+      let xres = await validator.getPqAttestationSignature(
+        fork, genesis_validators_root, data)
+      if xres.isOk():
+        Result[ConsensusSignature, string].ok(toConsensusSignature(xres.get()))
+      else:
+        Result[ConsensusSignature, string].err(xres.error())
+    else:
+      let bres = await validator.getAttestationSignature(
+        fork, genesis_validators_root, data)
+      if bres.isOk():
+        Result[ConsensusSignature, string].ok(toConsensusSignature(bres.get()))
+      else:
+        Result[ConsensusSignature, string].err(bres.error())
+  if sigRes.isErr():
+    warn "Unable to sign PQ-DAS attestation",
+      validator = shortLog(validator), error_msg = sigRes.error()
+    return
+  discard await node.router.routePqDasAttestation(
+    PqDasSingleAttestation(
+      committee_index: committee_index,
+      attester_index: validator_index.uint64,
+      data: data,
+      signature: sigRes.get()),
+    subnet_id, checkSignature = false, checkValidator = false)
 
 proc sendAttestations(
     node: BeaconNode, head: BlockRef, slot: Slot,
@@ -1252,7 +1507,9 @@ proc sendAttestations(
         return
     committees_per_slot = get_committee_count_per_slot(epochRef.shufflingRef)
     fork = node.dag.forkAtEpoch(slot.epoch)
-    isPq = node.dag.cfg.consensusForkAtEpoch(slot.epoch) == ConsensusFork.Izar
+    forkAtSlot = node.dag.cfg.consensusForkAtEpoch(slot.epoch)
+    isPq = forkAtSlot == ConsensusFork.Izar
+    isPqDas = forkAtSlot == ConsensusFork.PqDas
     genesis_validators_root = node.dag.genesis_validators_root
     data = makeAttestationData(
       epochRef, attestationHead,
@@ -1260,6 +1517,42 @@ proc sendAttestations(
     # TODO signing_root is recomputed in produceAndSignAttestation/signAttestation just after
     signingRoot =
       compute_attestation_signing_root(fork, genesis_validators_root, data)
+
+  if isPqDas:
+    var pqData = data
+    withState(node.dag.headState):
+      when consensusFork == ConsensusFork.PqDas:
+        pqData.target = Checkpoint(
+          epoch: forkyState.data.current_round_start_epoch,
+          root: forkyState.data.current_round_target_root)
+    let
+      pqCommitteesPerSlot = get_committee_count_per_slot_pq_das(epochRef.shufflingRef)
+      dataRoot = hash_tree_root(pqData)
+      ffgRoot = eth2digest(SSZ.encode((source: pqData.source, target: pqData.target)))
+      pqSigningRoot = compute_attestation_signing_root(
+        fork, genesis_validators_root, pqData)
+    for committee_index in 0'u64 ..< pqCommitteesPerSlot:
+      let
+        committee = get_beacon_committee_pq_das(
+          epochRef.shufflingRef, slot, committee_index, pqCommitteesPerSlot)
+        subnet_id = compute_subnet_for_attestation_pq_das(
+          pqCommitteesPerSlot, slot, committee_index)
+      for validator_index in committee:
+        let validator = node.getValidatorForDuties(validator_index, slot).valueOr:
+          continue
+        node.attachedValidators.slashingProtection.registerPqDasAttestation(
+          validator_index, validator.pubkey, pqData.slot.epoch,
+          pqData.source.epoch, pqData.target.epoch, dataRoot, ffgRoot,
+          pqSigningRoot).isOkOr:
+            warn "PQ-DAS slashing protection activated",
+              validator_index, badVoteDetails = error
+            continue
+        asyncSpawn createAndSendPqDasAttestation(
+          node, fork, genesis_validators_root, validator, validator_index,
+          committee_index, subnet_id, pqData)
+    return
+
+  let
     registeredRes = node.attachedValidators.slashingProtection.withContext:
       var tmp: seq[(RegisteredAttestation, SubnetId)]
 
@@ -1477,6 +1770,43 @@ proc createAndSendPqPayloadAttestation(
       validator_index: validator_index.uint64, data: data,
       signature: signature))
 
+proc createAndSendPqDasPayloadAttestation(
+    node: BeaconNode, fork: Fork, genesis_validators_root: Eth2Digest,
+    validator: AttachedValidator, validator_index: ValidatorIndex,
+    data: PayloadAttestationData) {.async: (raises: [CancelledError]).} =
+  let isPq =
+    withState(node.dag.headState):
+      when consensusFork == ConsensusFork.PqDas:
+        validator_index.uint64 < forkyState.data.validators.lenu64 and
+          is_pq_validator(
+            forkyState.data.validators.item(validator_index.uint64),
+            data.slot.epoch)
+      else:
+        false
+  let sigRes =
+    if isPq:
+      let xres = await validator.getPqPayloadAttestationSignature(
+        fork, genesis_validators_root, data)
+      if xres.isOk():
+        Result[ConsensusSignature, string].ok(toConsensusSignature(xres.get()))
+      else:
+        Result[ConsensusSignature, string].err(xres.error())
+    else:
+      let bres = await validator.getPayloadAttestationSignature(
+        fork, genesis_validators_root, data)
+      if bres.isOk():
+        Result[ConsensusSignature, string].ok(toConsensusSignature(bres.get()))
+      else:
+        Result[ConsensusSignature, string].err(bres.error())
+  if sigRes.isErr():
+    warn "Unable to sign PQ-DAS payload attestation",
+      validator = shortLog(validator), error_msg = sigRes.error()
+    return
+  discard await node.router.routePqDasPayloadAttestationMessage(
+    PqDasPayloadAttestationMessage(
+      validator_index: validator_index.uint64, data: data,
+      signature: sigRes.get()))
+
 proc sendPayloadAttestations(
     node: BeaconNode, head: BlockRef, slot: Slot
 ) {.async: (raises: [CancelledError]).} =
@@ -1532,9 +1862,15 @@ proc sendPayloadAttestations(
       payload_present: payload_present,
       blob_data_available: blob_data_available)
 
-  let isPq = node.dag.cfg.consensusForkAtEpoch(slot.epoch) == ConsensusFork.Izar
+  let
+    forkAtSlot = node.dag.cfg.consensusForkAtEpoch(slot.epoch)
+    isPq = forkAtSlot == ConsensusFork.Izar
+    isPqDas = forkAtSlot == ConsensusFork.PqDas
   for (vidx, validator) in duties:
-    if isPq:
+    if isPqDas:
+      asyncSpawn createAndSendPqDasPayloadAttestation(
+        node, fork, genesis_validators_root, validator, vidx, data)
+    elif isPq:
       asyncSpawn createAndSendPqPayloadAttestation(
         node, fork, genesis_validators_root, validator, vidx, data)
     else:
@@ -1590,6 +1926,43 @@ proc signAndSendPqProposerPreferences(
     await node.signAndSendPqProposerPreference(
       validator, fork, genesis_validators_root, data)
     await sleepAsync(chronos.milliseconds(1))
+
+proc signAndSendPqDasProposerPreference(
+    node: BeaconNode, validator: AttachedValidator,
+    fork: Fork, genesis_validators_root: Eth2Digest,
+    data: ProposerPreferences) {.async: (raises: [CancelledError]).} =
+  let isPq =
+    withState(node.dag.headState):
+      when consensusFork == ConsensusFork.PqDas:
+        data.validator_index < forkyState.data.validators.lenu64 and
+          is_pq_validator(
+            forkyState.data.validators.item(data.validator_index),
+            data.proposal_slot.epoch)
+      else:
+        false
+  let sigRes =
+    if isPq:
+      let xres = await validator.getPqProposerPreferencesSignature(
+        fork, genesis_validators_root, data)
+      if xres.isOk():
+        Result[ConsensusSignature, string].ok(toConsensusSignature(xres.get()))
+      else:
+        Result[ConsensusSignature, string].err(xres.error())
+    else:
+      let bres = await validator.getProposerPreferencesSignature(
+        fork, genesis_validators_root, data)
+      if bres.isOk():
+        Result[ConsensusSignature, string].ok(toConsensusSignature(bres.get()))
+      else:
+        Result[ConsensusSignature, string].err(bres.error())
+  if sigRes.isErr():
+    warn "Unable to sign PQ-DAS proposer preferences",
+      validator = shortLog(validator), error_msg = sigRes.error()
+    node.sentProposerPreferences[data.proposal_slot.epoch.uint64 mod 2].excl(
+      (data.validator_index, data.proposal_slot))
+    return
+  discard await node.router.routePqDasProposerPreferences(
+    PqDasSignedProposerPreferences(message: data, signature: sigRes.get()))
 
 proc sendProposerPreferences(
     node: BeaconNode, head: BlockRef,
@@ -1647,7 +2020,11 @@ proc sendProposerPreferences(
 
           node.sentProposerPreferences[proposal_slot.epoch.uint64 mod 2].incl(
             (validator_index.uint64, proposal_slot))
-          if consensusFork == ConsensusFork.Izar:
+          if consensusFork == ConsensusFork.PqDas:
+            asyncSpawn node.signAndSendPqDasProposerPreference(
+              validator, node.dag.forkAtEpoch(proposal_slot.epoch),
+              genesis_validators_root, data)
+          elif consensusFork == ConsensusFork.Izar:
             pqPreferences.add (
               validator, node.dag.forkAtEpoch(proposal_slot.epoch), data)
           else:
@@ -2032,6 +2409,23 @@ proc updateValidators(
             index: index, validator: validators[int index]
           ))
         )
+
+proc updateValidators(
+    node: BeaconNode, validators: openArray[PqDasValidator]) =
+  for i in node.dutyValidatorCount..validators.high:
+    let
+      v = node.attachedValidators[].getValidator(validators[i].pubkey).valueOr:
+        continue
+    node.attachedValidators[].setValidatorIndex(v, ValidatorIndex(i))
+
+  node.dutyValidatorCount = validators.len
+
+  for validator in node.attachedValidators[]:
+    if validator.needsUpdate and validator.index.isSome():
+      let index = validator.index.get()
+      if index < validators.lenu64:
+        validator.activationEpoch = validators[int index].activation_epoch
+        validator.updated = true
 
 proc updatePqValidators(node: BeaconNode, state: izar.BeaconState) =
   ## `updateValidators` for PQ validators, which are found by XMSS key.

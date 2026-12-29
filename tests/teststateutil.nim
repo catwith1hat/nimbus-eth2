@@ -141,7 +141,7 @@ proc getTestStates*(
     info: ForkedEpochInfo
     cfg = defaultRuntimeConfig
 
-  static: doAssert high(ConsensusFork) == ConsensusFork.Izar
+  static: doAssert high(ConsensusFork) == ConsensusFork.PqDas
   if consensusFork >= ConsensusFork.Altair:
     cfg.ALTAIR_FORK_EPOCH = 1.Epoch
   if consensusFork >= ConsensusFork.Bellatrix:
@@ -156,8 +156,11 @@ proc getTestStates*(
     cfg.FULU_FORK_EPOCH = 6.Epoch
   if consensusFork >= ConsensusFork.Gloas:
     cfg.GLOAS_FORK_EPOCH = 7.Epoch
-  if consensusFork >= ConsensusFork.Heze:
+  if consensusFork >= ConsensusFork.Heze and
+      consensusFork != ConsensusFork.PqDas:
     cfg.HEZE_FORK_EPOCH = 8.Epoch
+  if consensusFork == ConsensusFork.PqDas:
+    cfg.PQ_DAS_FORK_EPOCH = 8.Epoch
 
   for i, epoch in stateEpochs:
     let slot = epoch.Epoch.start_slot

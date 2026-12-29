@@ -156,6 +156,7 @@ type
     executionPayloadBidPool*: ref ExecutionPayloadBidPool
     payloadAttestationPool*: ref PayloadAttestationPool
     pqAttestationPool*: ref PqAttestationPool
+    pqDasAttestationPool*: ref PqDasAttestationPool
     seenProposerPreferences*: SeenProposerPreferences
 
     doppelgangerDetection*: DoppelgangerProtection
@@ -715,7 +716,8 @@ proc checkKnownValidatorSlashing(
     msg:
       ProposerSlashing | phase0.AttesterSlashing |
       electra.AttesterSlashing | gloas.AttesterSlashing |
-      PqProposerSlashing | izar.AttesterSlashing) =
+      PqProposerSlashing | izar.AttesterSlashing |
+      PqDasProposerSlashing | pq_das.AttesterSlashing) =
   for idx in getValidatorIndices(msg):
     let i = ValidatorIndex.init(idx).valueOr:
       continue
@@ -726,7 +728,7 @@ proc processAttesterSlashing*(
     self: var Eth2Processor, src: MsgSource,
     attesterSlashing:
       electra.AttesterSlashing | gloas.AttesterSlashing |
-      izar.AttesterSlashing): ValidationRes =
+      izar.AttesterSlashing | pq_das.AttesterSlashing): ValidationRes =
   logScope:
     attesterSlashing = shortLog(attesterSlashing)
 
@@ -753,7 +755,8 @@ proc processAttesterSlashing*(
 
 proc processProposerSlashing*(
     self: var Eth2Processor, src: MsgSource,
-    proposerSlashing: ProposerSlashing | PqProposerSlashing
+    proposerSlashing:
+      ProposerSlashing | PqProposerSlashing | PqDasProposerSlashing
 ): Result[void, ValidationError] =
   logScope:
     proposerSlashing = shortLog(proposerSlashing)
@@ -779,7 +782,9 @@ proc processProposerSlashing*(
 
 proc processSignedVoluntaryExit*(
     self: var Eth2Processor, src: MsgSource,
-    signedVoluntaryExit: SignedVoluntaryExit): Result[void, ValidationError] =
+    signedVoluntaryExit:
+      SignedVoluntaryExit | PqDasSignedVoluntaryExit):
+    Result[void, ValidationError] =
   logScope:
     signedVoluntaryExit = shortLog(signedVoluntaryExit)
 
@@ -941,7 +946,9 @@ proc processLightClientOptimisticUpdate*(
 
 proc processExecutionPayloadBid*(
     self: var Eth2Processor,
-    signedBid: gloas.SignedExecutionPayloadBid | izar.SignedExecutionPayloadBid
+    signedBid:
+      gloas.SignedExecutionPayloadBid | izar.SignedExecutionPayloadBid |
+      pq_das.SignedExecutionPayloadBid
 ): ValidationRes =
   let wallTime = self.getCurrentBeaconTime()
 
@@ -1099,5 +1106,68 @@ proc processPqProposerPreferences*(
       self.dag, self.seenProposerPreferences, signed_preferences,
       wallTime).isOkOr:
     debug "Dropping proposer preferences", reason = $error
+    return err(error)
+  ok()
+
+# PQ-DAS
+
+proc processPqDasAttestation*(
+    self: ref Eth2Processor, src: MsgSource,
+    attestation: PqDasSingleAttestation, subnet_id: uint64,
+    checkSignature, checkValidator: bool): ValidationRes =
+  let wallTime = self.getCurrentBeaconTime()
+  let hasSeen = self.pqDasAttestationPool[].hasSeen(
+    attestation.data.slot.epoch, attestation.attester_index)
+  let vidx = self.attestationPool.validatePqDasAttestation(
+      self.envelopeQuarantine, attestation, wallTime, subnet_id, hasSeen,
+      checkSignature).valueOr:
+    debug "Dropping PQ-DAS attestation", reason = $error
+    beacon_attestations_dropped.inc(1, [$error[0]])
+    return err(error)
+
+  if checkValidator and (vidx in self.validatorPool[]):
+    return errReject(
+      "An attestation could not be sent from a validator that is " &
+        "also managed by the beacon node")
+
+  discard self.pqDasAttestationPool[].addSingleAttestation(attestation)
+  self.attestationPool[].addForkChoiceVotes(
+    attestation.data.slot, [vidx],
+    attestation.data.beacon_block_root,
+    CommitteeIndex(attestation.data.index), wallTime)
+  beacon_attestations_received.inc()
+  ok()
+
+proc processPqDasPayloadAttestationMessage*(
+    self: ref Eth2Processor, message: PqDasPayloadAttestationMessage
+): ValidationRes =
+  let wallTime = self.getCurrentBeaconTime()
+  validatePqDasPayloadAttestationMessage(
+      self.dag, self.quarantine, self.payloadAttestationPool, message,
+      wallTime).isOkOr:
+    debug "Dropping PQ-DAS payload attestation", reason = $error
+    beacon_payload_attestations_dropped.inc(1, [$error[0]])
+    return err(error)
+
+  discard self.payloadAttestationPool[].addPayloadAttestation(
+    PayloadAttestationMessage(
+      validator_index: message.validator_index, data: message.data),
+    wallTime)
+
+  self.attestationPool[].forkChoice.on_payload_attestation_message(
+      self.dag, message.validator_index, message.data, wallTime).isOkOr:
+    debug "on_payload_attestation_message failed", error
+
+  beacon_payload_attestations_received.inc()
+  ok()
+
+proc processPqDasProposerPreferences*(
+    self: ref Eth2Processor, src: MsgSource,
+    signed_preferences: PqDasSignedProposerPreferences): ValidationRes =
+  let wallTime = self.getCurrentBeaconTime()
+  validatePqDasProposerPreferences(
+      self.dag, self.seenProposerPreferences, signed_preferences,
+      wallTime).isOkOr:
+    debug "Dropping PQ-DAS proposer preferences", reason = $error
     return err(error)
   ok()

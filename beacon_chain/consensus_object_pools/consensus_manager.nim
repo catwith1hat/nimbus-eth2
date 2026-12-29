@@ -328,7 +328,7 @@ proc getFeeRecipient*(
   let validator =
     if validatorIdx.isSome():
       withState(self.dag.headState):
-        when consensusFork == ConsensusFork.Izar:
+        when consensusFork in {ConsensusFork.Izar, ConsensusFork.PqDas}:
           # TODO PQ: default fee recipients from PQ withdrawal credentials
           Opt.none Validator
         else:
@@ -347,7 +347,8 @@ proc getGasLimit*(self: ConsensusManager, pubkey: ValidatorPubKey): uint64 =
   getGasLimit(self.validatorsDir, self.defaultGasLimit, pubkey)
 
 func pendingBuilderPayment(
-    state: gloas.BeaconState | heze.BeaconState | izar.BeaconState
+    state: gloas.BeaconState | heze.BeaconState | izar.BeaconState |
+           pq_das.BeaconState
 ): Opt[BuilderPendingWithdrawal] =
   ## The `BuilderPendingPayment` from `process_execution_payload_bid`
   template bid: untyped = state.latest_execution_payload_bid

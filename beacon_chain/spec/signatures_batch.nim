@@ -394,9 +394,9 @@ proc collectProposerSignatureSet*(
 
   for forkedBlock in blocks:
     withBlck(forkedBlock):
-      when consensusFork == ConsensusFork.Izar:
-        # XMSS signatures cannot join a BLS batch; PQ blocks are verified by
-        # `verifyPqBlockCrypto` or the state transition instead
+      when consensusFork in {ConsensusFork.Izar, ConsensusFork.PqDas}:
+        # XMSS / hybrid signatures cannot join a BLS batch; PQ blocks are verified
+        # by `verifyPqBlockCrypto` / `verifyPqDasBlockCrypto` or the STF instead
         discard
       else:
         let

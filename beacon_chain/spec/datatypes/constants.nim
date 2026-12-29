@@ -36,6 +36,25 @@ const
     ## There are no aggregators: every node is on the one attestation subnet
   SUBNETS_PER_NODE_IZAR*: uint64 = 1
 
+  # PQ-DAS networking & crypto constants
+  PQ_DAS_SUBNET_COUNT*: uint64 = 128
+  ATTESTATION_SUBNET_PREFIX_BITS_PQ_DAS*: uint64 =
+    7'u64 + ATTESTATION_SUBNET_EXTRA_BITS
+  BLS_SIGNATURE_SIZE*: uint64 = 96
+  XMSS_DEPOSIT_PREFIX*: array[8, byte] = default(array[8, byte])
+  TIMELY_SOURCE_WEIGHT_PQ_DAS*: uint64 = 15
+  TIMELY_HEAD_WEIGHT_PQ_DAS*: uint64 = 15
+  BLS_HAIRCUT_SCALE*: uint64 = 10000
+  SAMPLED_ABANDONMENT_AGAINST_THRESHOLD_BPS*: uint64 = 7000
+  SAMPLED_ABANDONMENT_MIN_OBSERVATION_BPS*: uint64 = 8000
+  SAMPLED_ABANDONMENT_SCALE*: uint64 = 10000
+  SUPERNODE_SAMPLING_MARGIN_BPS*: uint64 = 300
+  SUPERNODE_SAMPLING_MARGIN_SCALE*: uint64 = 10000
+
+static: doAssert 1'u64 shl (
+  ATTESTATION_SUBNET_PREFIX_BITS_PQ_DAS - ATTESTATION_SUBNET_EXTRA_BITS) ==
+    PQ_DAS_SUBNET_COUNT
+
 const
   # 2^64 - 1 in spec
   FAR_FUTURE_SLOT* = Slot(not 0'u64)
@@ -65,6 +84,9 @@ const
   DOMAIN_PTC_ATTESTER* = DomainType([byte 0x0c, 0x00, 0x00, 0x00])
   DOMAIN_PROPOSER_PREFERENCES* = DomainType([byte 0x0d, 0x00, 0x00, 0x00])
   DOMAIN_BUILDER_DEPOSIT* = DomainType([byte 0x0e, 0x00, 0x00, 0x00])
+
+  # PQ-DAS domains
+  DOMAIN_PQ_DAS_AUDIT* = DomainType([byte 0x14, 0x00, 0x00, 0x00])
 
   # https://github.com/ethereum/consensus-specs/blob/v1.4.0-beta.5/specs/phase0/fork-choice.md#configuration
   PROPOSER_SCORE_BOOST*: uint64 = 40

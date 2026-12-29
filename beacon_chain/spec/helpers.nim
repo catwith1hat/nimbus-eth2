@@ -418,7 +418,8 @@ func is_merge_transition_complete*(
   state.latest_execution_payload_header != defaultExecutionPayloadHeader
 
 func is_merge_transition_complete*(
-    state: gloas.BeaconState | heze.BeaconState | izar.BeaconState): bool =
+    state: gloas.BeaconState | heze.BeaconState | izar.BeaconState |
+           pq_das.BeaconState): bool =
   not state.latest_block_hash.isZero
 
 # https://github.com/ethereum/consensus-specs/blob/v1.7.0-beta.4/specs/heze/p2p-interface.md#modified-verify_block_body_operation_limits
@@ -480,6 +481,105 @@ func verify_block_body_operation_limits*(
   # [Modified in Izar] Voluntary exits, BLS to execution changes and payload
   # attestations have no limit of their own
   ok()
+
+func verify_block_body_operation_limits*(
+    body: pq_das.SomeBeaconBlockBody): Result[void, cstring] =
+  if body.proposer_slashings.lenu64 > MAX_PROPOSER_SLASHINGS:
+    return err("too many proposer slashings")
+  if body.attester_slashings.lenu64 > MAX_ATTESTER_SLASHINGS_PQ_DAS:
+    return err("too many attester slashings")
+  if body.attestations.lenu64 > MAX_ATTESTATIONS_PQ_DAS:
+    return err("too many attestations")
+  if body.voluntary_exits.lenu64 > MAX_VOLUNTARY_EXITS:
+    return err("too many voluntary exits")
+  if body.bls_to_execution_changes.lenu64 > MAX_BLS_TO_EXECUTION_CHANGES:
+    return err("too many bls to execution changes")
+  ok()
+
+func verify_execution_requests_limits*(
+    execution_requests: pq_das.ExecutionRequests
+): Result[void, cstring] =
+  if execution_requests.withdrawals.lenu64 >
+      MAX_WITHDRAWAL_REQUESTS_PER_PAYLOAD:
+    return err("too many withdrawal requests")
+  if execution_requests.consolidations.lenu64 >
+      MAX_CONSOLIDATION_REQUESTS_PER_PAYLOAD:
+    return err("too many consolidation requests")
+  if execution_requests.builder_deposits.lenu64 >
+      MAX_BUILDER_DEPOSIT_REQUESTS_PER_PAYLOAD:
+    return err("too many builder deposit requests")
+  if execution_requests.builder_exits.lenu64 >
+      MAX_BUILDER_EXIT_REQUESTS_PER_PAYLOAD:
+    return err("too many builder exit requests")
+  if execution_requests.validator_pq_registrations.lenu64 >
+      MAX_VALIDATOR_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD_PQ_DAS:
+    return err("too many validator PQ registration requests")
+  if execution_requests.builder_pq_registrations.lenu64 >
+      MAX_BUILDER_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD_PQ_DAS:
+    return err("too many builder PQ registration requests")
+  ok()
+
+func get_proposer_audit_seed*(
+    state: pq_das.BeaconState, proposer_index: ValidatorIndex,
+    body: pq_das.SomeBeaconBlockBody): Eth2Digest =
+  ## Return the deterministic, ungrindable 32-byte audit seed derived from the
+  ## current block proposer's verified RANDAO reveal.
+  let
+    epoch = state.slot.epoch()
+    proposer = state.validators.item(proposer_index)
+  if is_pq_validator(proposer, epoch):
+    var buf {.noinit.}: array[4 + VRF_VALUE_SIZE, byte]
+    buf[0 ..< 4] = distinctBase(DOMAIN_PQ_DAS_AUDIT)
+    buf[4 ..< buf.len] = body.randao_reveal.asSeq.toOpenArray(0, VRF_VALUE_SIZE - 1)
+    eth2digest(buf)
+  else:
+    var buf {.noinit.}: array[4 + BLS_SIGNATURE_SIZE + 8, byte]
+    buf[0 ..< 4] = distinctBase(DOMAIN_PQ_DAS_AUDIT)
+    if body.randao_reveal.len == int(BLS_SIGNATURE_SIZE):
+      buf[4 ..< 4 + int(BLS_SIGNATURE_SIZE)] = body.randao_reveal.asSeq
+    else:
+      zeroMem(addr buf[4], int(BLS_SIGNATURE_SIZE))
+    buf[4 + BLS_SIGNATURE_SIZE ..< buf.len] = uint_to_bytes(state.slot.uint64)
+    eth2digest(buf)
+
+func compute_audited_committee_index*(
+    audit_seed: Eth2Digest, audited_slot: Slot, committee_count: uint64): uint64 =
+  ## Return the single secret-audited committee index for ``audited_slot``.
+  var buf {.noinit.}: array[32 + 8, byte]
+  buf[0 ..< 32] = audit_seed.data
+  buf[32 ..< 40] = uint_to_bytes(audited_slot.uint64)
+  bytes_to_uint64(eth2digest(buf).data.toOpenArray(0, 7)) mod committee_count
+
+func get_block_audited_slot_range*(
+    cfg: RuntimeConfig, state: pq_das.BeaconState, parent_slot: Slot): seq[Slot] =
+  ## Return the prior un-audited slot(s) audited by a block at ``state.slot``.
+  ## Strictly ``[state.slot - 1]`` when ``MAX_AUDITED_SLOTS_PER_BLOCK == 1``
+  ## (no missed-slot rollover). Never audits pre-fork slots or slots below
+  ## ``parent_slot``.
+  if cfg.PQ_DAS_FORK_EPOCH.uint64 == FAR_FUTURE_EPOCH.uint64:
+    return @[]
+  let
+    fork_slot = cfg.PQ_DAS_FORK_EPOCH.start_slot().uint64
+    sub_slot =
+      if state.slot.uint64 > MAX_AUDITED_SLOTS_PER_BLOCK:
+        state.slot.uint64 - MAX_AUDITED_SLOTS_PER_BLOCK
+      else:
+        0'u64
+    start_slot = max(max(fork_slot, parent_slot.uint64), sub_slot)
+  if start_slot >= state.slot.uint64:
+    return @[]
+  var res = newSeqOfCap[Slot](int(state.slot.uint64 - start_slot))
+  for s in start_slot ..< state.slot.uint64:
+    res.add Slot(s)
+  res
+
+func is_in_inactivity_leak*(state: pq_das.BeaconState): bool =
+  ## Measure finality delay in FFG rounds so multi-epoch rounds do not trigger
+  ## false inactivity leaks.
+  if state.current_ffg_round <= 1'u64:
+    return false
+  (state.current_ffg_round - 1'u64 - state.finalized_round) >
+    MIN_ROUNDS_TO_INACTIVITY_PENALTY
 
 # https://github.com/ethereum/consensus-specs/blob/v1.5.0-alpha.9/sync/optimistic.md#helpers
 func is_execution_block*(body: SomeForkyBeaconBlockBody): bool =
@@ -579,7 +679,8 @@ func computeRequestsHash*(
 # [Modified in Gloas:EIP8282] also commits to builder deposit/exit requests
 # [Modified in Heze:EIP8483] also commits to PQ registration requests
 func computeRequestsHash*(
-    requests: gloas.ExecutionRequests | heze.ExecutionRequests): EthHash32 =
+    requests: gloas.ExecutionRequests | heze.ExecutionRequests |
+              pq_das.ExecutionRequests): EthHash32 =
 
   template individualHash(requestType, requestList): Digest =
     computeDigest:
@@ -719,7 +820,8 @@ func compute_execution_block_hash*(blck: ForkyBeaconBlock): Eth2Digest =
 
 func compute_execution_block_hash*(
     envelope: gloas.ExecutionPayloadEnvelope | heze.ExecutionPayloadEnvelope |
-              izar.PqExecutionPayloadEnvelope): Eth2Digest =
+              izar.PqExecutionPayloadEnvelope |
+              pq_das.PqDasExecutionPayloadEnvelope): Eth2Digest =
   const consensusFork = typeof(envelope).kind
   compute_execution_block_hash(
     consensusFork,

@@ -152,6 +152,11 @@ func getAttestationTopic*(forkDigest: ForkDigest,
   ## For subscribing and unsubscribing to/from a subnet.
   eth2Prefix(forkDigest) & "beacon_attestation_" & $(subnetId) & "/ssz_snappy"
 
+func getAttestationTopic*(forkDigest: ForkDigest,
+                          subnetId: uint64): string =
+  ## PQ-DAS attestation subnet topic supporting ``0 ..< PQ_DAS_SUBNET_COUNT`` (128).
+  eth2Prefix(forkDigest) & "beacon_attestation_" & $(subnetId) & "/ssz_snappy"
+
 # https://github.com/ethereum/consensus-specs/blob/v1.7.0-beta.0/specs/altair/p2p-interface.md#topics-and-messages
 func getSyncCommitteeTopic*(forkDigest: ForkDigest,
                             subcommitteeIdx: SyncSubcommitteeIndex): string =
@@ -236,7 +241,7 @@ func getTargetGossipState*(epoch: Epoch, cfg: RuntimeConfig, isBehind: bool):
   if isBehind:
     return static(HashSet[Epoch]())
 
-  static: doAssert high(ConsensusFork) == ConsensusFork.Izar
+  static: doAssert high(ConsensusFork) == ConsensusFork.PqDas
   var epochs = newSeqOfCap[Epoch](
     int(high(ConsensusFork)) + 1 + len(cfg.BLOB_SCHEDULE))
   for bpo in cfg.BLOB_SCHEDULE:
@@ -251,6 +256,7 @@ func getTargetGossipState*(epoch: Epoch, cfg: RuntimeConfig, isBehind: bool):
   epochs.add cfg.GLOAS_FORK_EPOCH
   epochs.add cfg.HEZE_FORK_EPOCH
   epochs.add cfg.IZAR_FORK_EPOCH
+  epochs.add cfg.PQ_DAS_FORK_EPOCH
 
   # Fusaka, Glamsterdam, and further forks' BPOs epochs interleave with fork
   # epochs; ensure they're treated uniformly.

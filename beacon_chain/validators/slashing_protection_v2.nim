@@ -220,6 +220,14 @@ type
     sqlAttForSameTargetEpoch: SqliteStmt[(ValidatorInternalID, int64), Hash32]
     sqlAttSurrounds: SqliteStmt[(ValidatorInternalID, int64, int64, int64, int64), (int64, int64, Hash32)]
     sqlAttMinSourceTargetEpochs: SqliteStmt[ValidatorInternalID, (int64, int64)]
+    pqDasReady: bool
+    sqlPqDasInsertAtt: SqliteStmt[
+      (ValidatorInternalID, int64, int64, int64, Hash32, Hash32, Hash32), void]
+    sqlPqDasAttForSameEpoch: SqliteStmt[(ValidatorInternalID, int64), Hash32]
+    sqlPqDasAttForSameTargetEpoch: SqliteStmt[
+      (ValidatorInternalID, int64), (int64, Hash32, Hash32)]
+    sqlPqDasAttSurrounds: SqliteStmt[
+      (ValidatorInternalID, int64, int64, int64, int64), (int64, int64, Hash32)]
     sqlBlockForSameSlot: SqliteStmt[(ValidatorInternalID, int64), Hash32]
     sqlBlockMinSlot: SqliteStmt[ValidatorInternalID, int64]
     sqlMaxBlockAtt: SqliteStmt[ValidatorInternalID, (int64, int64, int64)]
@@ -330,6 +338,36 @@ proc checkDB(db: SlashingProtectionDB_v2,
 
   ok()
 
+proc hasPqDasTable(db: SlashingProtectionDB_v2): bool =
+  let stmt = db.backend.prepareStmt("""
+    SELECT 1
+     FROM sqlite_master
+     WHERE type='table' AND name='pq_das_signed_attestations'
+    """, NoParams, int64, managed = false).get()
+  var found: int64
+  discard stmt.exec do (res: int64):
+    found = res
+  stmt.dispose()
+  found != 0
+
+proc ensurePqDasTable(db: SlashingProtectionDB_v2) =
+  ## Companion table for PQ-DAS 3-clause slashing protection without altering
+  ## the existing EIP-3076 `signed_attestations` schema or DB version.
+  db.backend.exec("""
+    CREATE TABLE IF NOT EXISTS pq_das_signed_attestations(
+        validator_id INTEGER NOT NULL,
+        att_epoch INTEGER NOT NULL,
+        source_epoch INTEGER NOT NULL,
+        target_epoch INTEGER NOT NULL,
+        data_root BLOB NOT NULL,
+        ffg_root BLOB NOT NULL,
+        signing_root BLOB NOT NULL,
+        FOREIGN KEY(validator_id) REFERENCES validators(id),
+        UNIQUE (validator_id, att_epoch)
+    );
+  """).expect("DB should be working and \"pq_das_signed_attestations\" ready")
+  db.pqDasReady = true
+
 proc setupCachedQueries(db: SlashingProtectionDB_v2) =
   ## Create prepared queries for reuse
 
@@ -416,6 +454,54 @@ proc setupCachedQueries(db: SlashingProtectionDB_v2) =
       NULL
     """, ValidatorInternalID, (int64, int64)
   ).get()
+
+  db.pqDasReady = db.hasPqDasTable()
+  if db.pqDasReady:
+    db.sqlPqDasInsertAtt = db.backend.prepareStmt("""
+      INSERT INTO pq_das_signed_attestations(
+        validator_id,
+        att_epoch,
+        source_epoch,
+        target_epoch,
+        data_root,
+        ffg_root,
+        signing_root)
+      VALUES
+        (?,?,?,?,?,?,?);
+    """, (ValidatorInternalID, int64, int64, int64, Hash32, Hash32, Hash32), void).get()
+
+    db.sqlPqDasAttForSameEpoch = db.backend.prepareStmt("""
+      SELECT
+        data_root
+      FROM
+        pq_das_signed_attestations
+      WHERE
+        validator_id = ?
+        AND att_epoch = ?
+      """, (ValidatorInternalID, int64), Hash32).get()
+
+    db.sqlPqDasAttForSameTargetEpoch = db.backend.prepareStmt("""
+      SELECT
+        source_epoch, ffg_root, signing_root
+      FROM
+        pq_das_signed_attestations
+      WHERE
+        validator_id = ?
+        AND target_epoch = ?
+      """, (ValidatorInternalID, int64), (int64, Hash32, Hash32)).get()
+
+    db.sqlPqDasAttSurrounds = db.backend.prepareStmt("""
+      SELECT
+        source_epoch, target_epoch, signing_root
+      FROM
+        pq_das_signed_attestations
+      WHERE
+        validator_id = ?
+        AND ((source_epoch < ? AND ? < target_epoch) OR
+             (? < source_epoch AND target_epoch < ?))
+      LIMIT 1
+      """, (ValidatorInternalID, int64, int64, int64, int64),
+      (int64, int64, Hash32)).get()
 
   # Inspect blocks
   # --------------------------------------------------------
@@ -692,6 +778,8 @@ proc initCompatV1*(
     result.db.setupDB(genesis_validators_root)
     result.requiresMigration = false
 
+  # Ensure PQ-DAS companion table exists (leaves EIP-3076 tables untouched)
+  result.db.ensurePqDasTable()
   # Cached queries
   result.db.setupCachedQueries()
 
@@ -716,6 +804,8 @@ proc loadUnchecked*(
   if not alreadyExists:
     raise newException(IOError, "DB '" & path & "' does not exist.")
   result = T(backend: SqStoreRef.init(basePath, dbname, readOnly = readOnly).get())
+  if not readOnly:
+    result.ensurePqDasTable()
 
   # Cached queries
   result.setupCachedQueries()
@@ -1037,6 +1127,94 @@ proc checkSlashableAttestation*(
 
   ok()
 
+proc checkSlashablePqDasAttestationImpl(
+       db: SlashingProtectionDB_v2,
+       valID: ValidatorInternalID,
+       attEpoch: Epoch,
+       source: Epoch,
+       target: Epoch,
+       dataRoot: Eth2Digest,
+       ffgRoot: Eth2Digest
+     ): Result[void, BadVote] =
+  ## 3-clause PQ-DAS attestation slashing check:
+  ## 1. Same-epoch equivocation: reject any second vote in the same `att_epoch`
+  ##    (unless it has the exact same `data_root`).
+  ## 2. FFG double vote: reject votes with equal `target_epoch` whose
+  ##    `(source, target)` FFG checkpoints differ; allow honest multi-epoch
+  ##    re-votes sharing identical `(source, target)` in distinct `att_epoch`s.
+  ## 3. Surround vote: reject surrounding or surrounded votes.
+  if source > target:
+    return err(BadVote(kind: TargetPrecedesSource))
+
+  doAssert attEpoch <= high(int64).uint64
+  doAssert source <= high(int64).uint64
+  doAssert target <= high(int64).uint64
+
+  # Clause 1: same-epoch equivocation
+  var existingDataRoot: Eth2Digest
+  let epochStatus = db.sqlPqDasAttForSameEpoch.exec(
+      (valID, int64 attEpoch)) do (res: Hash32):
+    existingDataRoot.data = res
+  if epochStatus.foundAnyResult() and existingDataRoot != dataRoot:
+    return err(BadVote(
+      kind: DoubleVote,
+      existingAttestation: existingDataRoot))
+
+  # Clause 2: FFG double vote (allows honest multi-epoch re-votes with same FFG)
+  var
+    conflict = false
+    conflictRoot: Eth2Digest
+  discard db.sqlPqDasAttForSameTargetEpoch.exec(
+      (valID, int64 target)) do (res: (int64, Hash32, Hash32)):
+    if res[0] != int64(source) or res[1] != ffgRoot.data:
+      conflict = true
+      conflictRoot.data = res[2]
+  if conflict:
+    return err(BadVote(
+      kind: DoubleVote,
+      existingAttestation: conflictRoot))
+
+  # Clause 3: surround vote
+  var
+    surroundRoot: Eth2Digest
+    dbSource, dbTarget: Epoch
+  let surroundStatus = db.sqlPqDasAttSurrounds.exec(
+      (valID, int64 source, int64 target, int64 source, int64 target)
+    ) do (res: tuple[source, target: int64, root: Hash32]):
+      dbSource = Epoch res.source
+      dbTarget = Epoch res.target
+      surroundRoot.data = res.root
+  if surroundStatus.foundAnyResult():
+    return err(BadVote(
+      kind: SurroundVote,
+      existingAttestationRoot: surroundRoot,
+      sourceExisting: dbSource,
+      targetExisting: dbTarget,
+      sourceSlashable: source,
+      targetSlashable: target))
+
+  ok()
+
+proc checkSlashablePqDasAttestation*(
+       db: SlashingProtectionDB_v2,
+       index: Opt[ValidatorIndex],
+       validator: ValidatorPubKey,
+       attEpoch: Epoch,
+       source: Epoch,
+       target: Epoch,
+       dataRoot: Eth2Digest,
+       ffgRoot: Eth2Digest
+     ): Result[void, BadVote] =
+  if source > target:
+    return err(BadVote(kind: TargetPrecedesSource))
+  if not db.pqDasReady:
+    return ok()
+  let id = db.getValidatorInternalID(index, validator)
+  if id.isNone():
+    return ok()
+  checkSlashablePqDasAttestationImpl(
+    db, id.unsafeGet(), attEpoch, source, target, dataRoot, ffgRoot)
+
 # DB update
 # --------------------------------------------
 
@@ -1145,6 +1323,44 @@ proc registerAttestation*(
       kind: BadVoteKind.DatabaseError,
       message: status.error))
 
+  ok()
+
+proc registerPqDasAttestation*(
+       db: SlashingProtectionDB_v2,
+       index: Opt[ValidatorIndex],
+       validator: ValidatorPubKey,
+       attEpoch: Epoch,
+       source: Epoch,
+       target: Epoch,
+       dataRoot: Eth2Digest,
+       ffgRoot: Eth2Digest,
+       signingRoot: Eth2Digest
+     ): Result[void, BadVote] =
+  if source > target:
+    return err(BadVote(kind: TargetPrecedesSource))
+  let valID = db.getOrRegisterValidator(index, validator)
+  ? checkSlashablePqDasAttestationImpl(
+    db, valID, attEpoch, source, target, dataRoot, ffgRoot)
+
+  # Idempotent if exact same (att_epoch, data_root) is re-registered
+  var existingDataRoot: Eth2Digest
+  let epochStatus = db.sqlPqDasAttForSameEpoch.exec(
+      (valID, int64 attEpoch)) do (res: Hash32):
+    existingDataRoot.data = res
+  if epochStatus.foundAnyResult():
+    if existingDataRoot == dataRoot:
+      return ok()
+    return err(BadVote(
+      kind: DoubleVote,
+      existingAttestation: existingDataRoot))
+
+  let status = db.sqlPqDasInsertAtt.exec(
+    (valID, int64 attEpoch, int64 source, int64 target,
+     dataRoot.data, ffgRoot.data, signingRoot.data))
+  if status.isErr():
+    return err(BadVote(
+      kind: BadVoteKind.DatabaseError,
+      message: status.error))
   ok()
 
 template withContext*(dbParam: SlashingProtectionDB_v2, body: untyped): untyped =

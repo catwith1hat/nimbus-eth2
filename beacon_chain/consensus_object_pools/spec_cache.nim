@@ -97,27 +97,38 @@ iterator get_attesting_indices*(
 iterator get_attesting_indices*(
     shufflingRef: ShufflingRef,
     slot: Slot,
-    committee_bits: AttestationCommitteeBits | izar.CommitteeBits,
+    committee_bits: AttestationCommitteeBits | izar.CommitteeBits |
+                    pq_das.CommitteeBits,
     aggregation_bits: electra.AggregationBits | gloas.AggregationBits,
 ): ValidatorIndex =
   if slot.epoch == shufflingRef.epoch:
     var committee_offset = 0
     for index in get_committee_indices(committee_bits):
-      let committee_len = get_beacon_committee_len(shufflingRef, slot, index).int
-      if aggregation_bits.len < committee_offset + committee_len:
-        # Would overflow, invalid attestation caught in check_attestation()
-        break
+      when committee_bits is pq_das.CommitteeBits:
+        let committee = get_beacon_committee_pq_das(shufflingRef, slot, index)
+        if aggregation_bits.len < committee_offset + committee.len:
+          break
+        for i, attester_index in committee:
+          if aggregation_bits[committee_offset + i]:
+            yield attester_index
+        committee_offset += committee.len
+      else:
+        let committee_len = get_beacon_committee_len(shufflingRef, slot, index).int
+        if aggregation_bits.len < committee_offset + committee_len:
+          # Would overflow, invalid attestation caught in check_attestation()
+          break
 
-      for i, attester_index in get_beacon_committee(shufflingRef, slot, index):
-        if aggregation_bits[committee_offset + i]:
-          yield attester_index
+        for i, attester_index in get_beacon_committee(shufflingRef, slot, index):
+          if aggregation_bits[committee_offset + i]:
+            yield attester_index
 
-      committee_offset += committee_len
+        committee_offset += committee_len
 
 func get_attesting_indices*(
     shufflingRef: ShufflingRef,
     slot: Slot,
-    committee_bits: AttestationCommitteeBits | izar.CommitteeBits,
+    committee_bits: AttestationCommitteeBits | izar.CommitteeBits |
+                    pq_das.CommitteeBits,
     aggregation_bits: electra.AggregationBits | gloas.AggregationBits,
 ): seq[ValidatorIndex] =
   for vidx in shufflingRef.get_attesting_indices(slot, committee_bits, aggregation_bits):
@@ -139,7 +150,8 @@ iterator get_attesting_indices*(
     shufflingRef: ShufflingRef,
     attestation:
       electra.Attestation | electra.TrustedAttestation |
-      gloas.Attestation | gloas.TrustedAttestation | izar.Attestation,
+      gloas.Attestation | gloas.TrustedAttestation | izar.Attestation |
+      pq_das.Attestation,
 ): ValidatorIndex =
   for vidx in shufflingRef.get_attesting_indices(
     attestation.data.slot, attestation.committee_bits, attestation.aggregation_bits
@@ -151,7 +163,8 @@ iterator get_attesting_indices*(
     attestation:
       phase0.Attestation | phase0.TrustedAttestation |
       electra.Attestation | electra.TrustedAttestation |
-      gloas.Attestation | gloas.TrustedAttestation | izar.Attestation,
+      gloas.Attestation | gloas.TrustedAttestation | izar.Attestation |
+      pq_das.Attestation,
 ): ValidatorIndex =
   ## Iterate over the attesting indices based on the target of the attestation -
   ## looks up the shuffling based on the attestation target which in the case
@@ -232,8 +245,33 @@ func is_aggregator*(shufflingRef: ShufflingRef, slot: Slot,
     committee_len = get_beacon_committee_len(shufflingRef, slot, index)
   return is_aggregator(committee_len, slot_signature)
 
+func get_committee_count_per_slot_pq_das*(
+    shufflingRef: ShufflingRef): uint64 =
+  let active = count_active_validators(shufflingRef)
+  let groups =
+    (active + TARGET_AUDITED_ATTESTERS_PER_EPOCH - 1'u64) div
+      TARGET_AUDITED_ATTESTERS_PER_EPOCH
+  clamp(groups, 1'u64, MAX_COMMITTEES_PER_SLOT_PQ_DAS)
+
+func get_beacon_committee_pq_das*(
+    shufflingRef: ShufflingRef, slot: Slot, committee_index: uint64,
+    committees_per_slot: uint64): seq[ValidatorIndex] =
+  doAssert slot.epoch == shufflingRef.epoch
+  compute_committee(
+    shufflingRef.shuffled_active_validator_indices,
+    (slot mod SLOTS_PER_EPOCH) * committees_per_slot + committee_index,
+    committees_per_slot * SLOTS_PER_EPOCH)
+
+func get_beacon_committee_pq_das*(
+    shufflingRef: ShufflingRef, slot: Slot,
+    committee_index: uint64): seq[ValidatorIndex] =
+  get_beacon_committee_pq_das(
+    shufflingRef, slot, committee_index,
+    get_committee_count_per_slot_pq_das(shufflingRef))
+
 iterator get_ptc*(
-    state: gloas.BeaconState | heze.BeaconState | izar.BeaconState,
+    state: gloas.BeaconState | heze.BeaconState | izar.BeaconState |
+           pq_das.BeaconState,
     shufflingRef: ShufflingRef, slot: Slot): ValidatorIndex {.closure.} =
   let epoch = slot.epoch()
   var buffer {.noinit.}: array[40, byte]
@@ -243,14 +281,23 @@ iterator get_ptc*(
 
   var indices = newSeqOfCap[ValidatorIndex](PTC_SIZE)
 
-  let committees_per_slot = get_committee_count_per_slot(shufflingRef)
-  for committee_index in get_committee_indices(committees_per_slot):
-    let committee = get_beacon_committee(shufflingRef, slot, committee_index)
-    indices.add(committee)
+  when state is pq_das.BeaconState:
+    let committees_per_slot = get_committee_count_per_slot_pq_das(shufflingRef)
+    for committee_index in 0'u64 ..< committees_per_slot:
+      let committee = get_beacon_committee_pq_das(
+        shufflingRef, slot, committee_index, committees_per_slot)
+      indices.add(committee)
+  else:
+    let committees_per_slot = get_committee_count_per_slot(shufflingRef)
+    for committee_index in get_committee_indices(committees_per_slot):
+      let committee = get_beacon_committee(shufflingRef, slot, committee_index)
+      indices.add(committee)
 
   const size =
     when state is izar.BeaconState:
       PTC_SIZE_IZAR
+    elif state is pq_das.BeaconState:
+      PTC_SIZE_PQ_DAS
     else:
       PTC_SIZE
   for candidate_index in compute_balance_weighted_selection(

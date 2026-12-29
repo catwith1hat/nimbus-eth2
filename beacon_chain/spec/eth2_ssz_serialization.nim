@@ -22,6 +22,7 @@ from ./datatypes/fulu import SignedBeaconBlock, TrustedSignedBeaconBlock
 from ./datatypes/gloas import SignedBeaconBlock, TrustedSignedBeaconBlock
 from ./datatypes/heze import SignedBeaconBlock, TrustedSignedBeaconBlock
 from ./datatypes/izar import SignedBeaconBlock, TrustedSignedBeaconBlock
+from ./datatypes/pq_das import SignedBeaconBlock, TrustedSignedBeaconBlock
 
 export phase0, altair, ssz_codec, ssz_serialization, eth2_merkleization
 
@@ -95,6 +96,12 @@ template readSszBytes*(
   readAndUpdateRoot(data, val, updateRoot)
 template readSszBytes*(
     data: openArray[byte], val: var heze.TrustedSignedBeaconBlock, updateRoot = true) =
+  readAndUpdateRoot(data, val, updateRoot)
+template readSszBytes*(
+    data: openArray[byte], val: var pq_das.SignedBeaconBlock, updateRoot = true) =
+  readAndUpdateRoot(data, val, updateRoot)
+template readSszBytes*(
+    data: openArray[byte], val: var pq_das.TrustedSignedBeaconBlock, updateRoot = true) =
   readAndUpdateRoot(data, val, updateRoot)
 
 template readSszBytes*(

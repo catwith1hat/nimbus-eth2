@@ -1073,7 +1073,7 @@ func process_registry_updates*(
 func process_registry_updates*(
     cfg: RuntimeConfig,
     state: var (electra.BeaconState | fulu.BeaconState | gloas.BeaconState |
-                heze.BeaconState | izar.BeaconState),
+                heze.BeaconState | izar.BeaconState | pq_das.BeaconState),
     cache: var StateCache): Result[void, cstring] =
   # Process activation eligibility and ejections
   for index in 0 ..< state.validators.len:
@@ -1112,8 +1112,8 @@ func get_adjusted_total_slashing_balance*(
     elif state is bellatrix.BeaconState or state is capella.BeaconState or
          state is deneb.BeaconState or state is electra.BeaconState or
          state is fulu.BeaconState or state is gloas.BeaconState or
-         state is izar.BeaconState or
-         state is heze.BeaconState:
+         state is izar.BeaconState or state is heze.BeaconState or
+         state is pq_das.BeaconState:
       PROPORTIONAL_SLASHING_MULTIPLIER_BELLATRIX
     else:
       {.fatal: "process_slashings: incorrect BeaconState type".}
@@ -1143,7 +1143,7 @@ func get_slashing_penalty*(
     penalty_numerator div total_balance * increment
   elif consensusFork in
       [ConsensusFork.Electra, ConsensusFork.Fulu, ConsensusFork.Gloas,
-       ConsensusFork.Izar, ConsensusFork.Heze]:
+       ConsensusFork.Izar, ConsensusFork.Heze, ConsensusFork.PqDas]:
     let
       effective_balance_increments = validator.effective_balance div increment
       penalty_per_effective_balance_increment =
@@ -1242,7 +1242,8 @@ func process_participation_flag_updates*(
     state: var (altair.BeaconState | bellatrix.BeaconState |
                 capella.BeaconState | deneb.BeaconState |
                 electra.BeaconState | fulu.BeaconState |
-                gloas.BeaconState | heze.BeaconState | izar.BeaconState)) =
+                gloas.BeaconState | heze.BeaconState | izar.BeaconState |
+                pq_das.BeaconState)) =
   state.previous_epoch_participation = state.current_epoch_participation
 
   const zero = 0.ParticipationFlags
@@ -1335,7 +1336,8 @@ func process_inactivity_updates*(
 # https://github.com/ethereum/consensus-specs/blob/v1.5.0-alpha.3/specs/capella/beacon-chain.md#historical-summaries-updates
 func process_historical_summaries_update*(
     state: var (capella.BeaconState | deneb.BeaconState | electra.BeaconState |
-                fulu.BeaconState | gloas.BeaconState | heze.BeaconState | izar.BeaconState)):
+                fulu.BeaconState | gloas.BeaconState | heze.BeaconState |
+                izar.BeaconState | pq_das.BeaconState)):
     Result[void, cstring] =
   # Set historical block root accumulator.
   let next_epoch = get_current_epoch(state) + 1
@@ -1487,7 +1489,7 @@ func process_pending_deposits*(
 func process_pending_consolidations*(
     cfg: RuntimeConfig,
     state: var (electra.BeaconState | fulu.BeaconState | gloas.BeaconState |
-                heze.BeaconState | izar.BeaconState)):
+                heze.BeaconState | izar.BeaconState | pq_das.BeaconState)):
     Result[void, cstring] =
   let next_epoch = get_current_epoch(state) + 1
   var next_pending_consolidation = 0
@@ -1526,7 +1528,8 @@ func process_pending_consolidations*(
 
 # https://github.com/ethereum/consensus-specs/blob/v1.6.0-alpha.1/specs/fulu/beacon-chain.md#new-process_proposer_lookahead
 func process_proposer_lookahead*(
-    state: var (fulu.BeaconState | gloas.BeaconState | heze.BeaconState | izar.BeaconState),
+    state: var (fulu.BeaconState | gloas.BeaconState | heze.BeaconState |
+                izar.BeaconState | pq_das.BeaconState),
     cache: var StateCache): Result[void, cstring] =
   let
     total_slots      = state.proposer_lookahead.data.lenu64
@@ -1549,8 +1552,8 @@ func process_proposer_lookahead*(
 
 # https://github.com/ethereum/consensus-specs/blob/v1.6.0-alpha.6/specs/gloas/beacon-chain.md#new-get_builder_payment_quorum_threshold
 func get_builder_payment_quorum_threshold*(
-    state: gloas.BeaconState | heze.BeaconState |
-           izar.BeaconState,
+    state: gloas.BeaconState | heze.BeaconState | izar.BeaconState |
+           pq_das.BeaconState,
     cache: var StateCache): uint64 =
   ## Calculate the quorum threshold for builder payments.
   let quorum = (
@@ -1582,7 +1585,8 @@ func process_builder_pending_payments*(
 
 # https://github.com/ethereum/consensus-specs/blob/v1.7.0-alpha.12/specs/gloas/beacon-chain.md#new-process_ptc_window
 proc process_ptc_window*(
-    state: var (gloas.BeaconState | heze.BeaconState | izar.BeaconState),
+    state: var (gloas.BeaconState | heze.BeaconState | izar.BeaconState |
+                pq_das.BeaconState),
     cache: var StateCache) =
   ## Update the cached PTC window.
   let
@@ -2118,3 +2122,528 @@ proc process_epoch*(
   process_attesting_set_update(cfg, state, cache)
   process_ptc_window(state, cache)
   ok()
+
+# PQ-DAS epoch processing (v1.1 linear BLS EB haircut + cumulative FFG rounds)
+
+proc process_justification_and_finalization*(
+    state: var pq_das.BeaconState, cache: var StateCache) =
+  let
+    current_epoch = get_current_epoch(state)
+    total_active_balance = get_total_active_balance(state, cache)
+    current_target_balance = get_round_target_balance(
+      state, state.current_round_target_votes)
+    epochs_elapsed =
+      if current_epoch.uint64 >= state.current_round_start_epoch.uint64:
+        current_epoch.uint64 - state.current_round_start_epoch.uint64 + 1'u64
+      else:
+        0'u64
+    reached_supermajority = current_target_balance * 3 >= total_active_balance * 2
+    timed_out = epochs_elapsed >= get_max_ffg_round_epochs(state, cache)
+
+  if not (reached_supermajority or timed_out):
+    return
+
+  let
+    current_round = state.current_ffg_round
+    previous_target_balance = get_round_target_balance(
+      state, state.previous_round_target_votes)
+    old_prev_cp = state.previous_justified_checkpoint
+    old_curr_cp = state.current_justified_checkpoint
+    old_prev_round = state.previous_justified_round
+    old_curr_round = state.current_justified_round
+
+  state.previous_justified_checkpoint = state.current_justified_checkpoint
+  state.previous_justified_round = state.current_justified_round
+  var bits = (uint8(state.justification_bits) shl 1) and
+    uint8((2 ^ JUSTIFICATION_BITS_LENGTH) - 1)
+
+  if current_round > 1'u64 and
+      previous_target_balance * 3 >= total_active_balance * 2:
+    state.current_justified_checkpoint = Checkpoint(
+      epoch: state.previous_round_start_epoch,
+      root: state.previous_round_target_root)
+    state.current_justified_round = current_round - 1'u64
+    bits.setBit 1
+
+  if reached_supermajority:
+    state.current_justified_checkpoint = Checkpoint(
+      epoch: state.current_round_start_epoch,
+      root: state.current_round_target_root)
+    state.current_justified_round = current_round
+    bits.setBit 0
+
+  state.justification_bits = JustificationBits(bits)
+
+  # Standard 4-case Casper FFG finalization on round numbers
+  if (bits and 0b1110) == 0b1110 and old_prev_round > 0'u64 and
+      old_prev_round + 3'u64 == current_round:
+    state.finalized_checkpoint = old_prev_cp
+    state.finalized_round = old_prev_round
+  if (bits and 0b110) == 0b110 and old_prev_round > 0'u64 and
+      old_prev_round + 2'u64 == current_round:
+    state.finalized_checkpoint = old_prev_cp
+    state.finalized_round = old_prev_round
+  if (bits and 0b111) == 0b111 and old_curr_round > 0'u64 and
+      old_curr_round + 2'u64 == current_round:
+    state.finalized_checkpoint = old_curr_cp
+    state.finalized_round = old_curr_round
+  if (bits and 0b11) == 0b11 and old_curr_round > 0'u64 and
+      old_curr_round + 1'u64 == current_round:
+    state.finalized_checkpoint = old_curr_cp
+    state.finalized_round = old_curr_round
+
+  state.previous_round_target_votes = state.current_round_target_votes
+  state.current_round_target_votes =
+    RoundTargetVotes(BitSeq.init(state.validators.len))
+  state.previous_round_start_epoch = state.current_round_start_epoch
+  state.previous_round_target_root = state.current_round_target_root
+  state.current_ffg_round = current_round + 1'u64
+  state.current_round_start_epoch = current_epoch + 1
+  state.current_round_target_root = ZERO_HASH
+
+proc process_inactivity_updates*(
+    cfg: RuntimeConfig, state: var pq_das.BeaconState, cache: var StateCache) =
+  let previous_epoch = get_previous_epoch(state)
+  if previous_epoch < cfg.PQ_DAS_FORK_EPOCH:
+    return
+  let in_leak = is_in_inactivity_leak(state)
+  for slot_offset in 0 ..< int(SLOTS_PER_EPOCH):
+    let entry = state.audited_slots.item(slot_offset)
+    if not entry.audited:
+      continue
+    for _, index in get_beacon_committee(
+        state, entry.slot, entry.committee_index, cache):
+      let pre_score = state.inactivity_scores.item(index)
+      var score = pre_score
+      if has_flag(state.previous_epoch_participation[index],
+          TIMELY_TARGET_FLAG_INDEX) and not state.validators.item(index).slashed:
+        score -= min(1'u64, score)
+      else:
+        score += cfg.INACTIVITY_SCORE_BIAS
+      if not in_leak:
+        score -= min(cfg.INACTIVITY_SCORE_RECOVERY_RATE, score)
+      if score != pre_score:
+        state.inactivity_scores[index] = score
+
+func get_flag_index_deltas*(
+    cfg: RuntimeConfig, state: pq_das.BeaconState, flag_index: TimelyFlag,
+    cache: var StateCache): (seq[Gwei], seq[Gwei]) =
+  var
+    rewards = newSeq[Gwei](state.validators.len)
+    penalties = newSeq[Gwei](state.validators.len)
+  let previous_epoch = get_previous_epoch(state)
+  if previous_epoch < cfg.PQ_DAS_FORK_EPOCH:
+    return (rewards, penalties)
+
+  var
+    audited_indices: seq[ValidatorIndex]
+    audited_mult: seq[uint64]
+    seen_audited = newSeq[bool](state.validators.len)
+    audited_pos = newSeq[int](state.validators.len)
+  for slot_offset in 0 ..< int(SLOTS_PER_EPOCH):
+    let entry = state.audited_slots.item(slot_offset)
+    if not entry.audited:
+      continue
+    for _, index in get_beacon_committee(
+        state, entry.slot, entry.committee_index, cache):
+      if not seen_audited[index.int]:
+        seen_audited[index.int] = true
+        audited_pos[index.int] = audited_indices.len
+        audited_indices.add index
+        audited_mult.add entry.committee_count
+      else:
+        audited_mult[audited_pos[index.int]] = entry.committee_count
+
+  let
+    weight = PARTICIPATION_FLAG_WEIGHTS_PQ_DAS[flag_index]
+    base_reward_per_increment =
+      get_base_reward_per_increment(get_total_active_balance(state, cache))
+    in_leak = is_in_inactivity_leak(state)
+
+  if audited_indices.len > 0:
+    var
+      unslashed_participating: seq[ValidatorIndex]
+      participating_flags = newSeq[bool](audited_indices.len)
+    for i, idx in audited_indices:
+      if has_flag(state.previous_epoch_participation[idx], flag_index) and
+          not state.validators.item(idx).slashed:
+        participating_flags[i] = true
+        unslashed_participating.add idx
+    let
+      audited_increments =
+        get_total_balance(state, audited_indices).uint64 div
+          EFFECTIVE_BALANCE_INCREMENT
+      participating_increments =
+        get_total_balance(state, unslashed_participating).uint64 div
+          EFFECTIVE_BALANCE_INCREMENT
+
+    for i, idx in audited_indices:
+      if state.validators.item(idx).slashed:
+        continue
+      let
+        base_reward = get_base_reward(
+          state, idx, base_reward_per_increment).uint64
+        s_mult = audited_mult[i]
+      if participating_flags[i]:
+        if not in_leak:
+          let flag_reward =
+            ((base_reward * weight * participating_increments) div
+              audited_increments) * s_mult div WEIGHT_DENOMINATOR.uint64
+          rewards[idx.int] += Gwei(flag_reward)
+      elif flag_index != TIMELY_HEAD_FLAG_INDEX:
+        penalties[idx.int] += Gwei(
+          (base_reward * weight * s_mult) div WEIGHT_DENOMINATOR.uint64)
+
+  if flag_index != TIMELY_HEAD_FLAG_INDEX:
+    for idx in state.validators.vindices:
+      let v = state.validators.item(idx)
+      if v.slashed and previous_epoch + 1 < v.withdrawable_epoch:
+        let base_reward = get_base_reward(
+          state, idx, base_reward_per_increment).uint64
+        penalties[idx.int] += Gwei(
+          (base_reward * weight) div WEIGHT_DENOMINATOR.uint64)
+
+  (rewards, penalties)
+
+func get_inactivity_penalty_deltas*(
+    cfg: RuntimeConfig, state: pq_das.BeaconState,
+    cache: var StateCache): (seq[Gwei], seq[Gwei]) =
+  var
+    rewards = newSeq[Gwei](state.validators.len)
+    penalties = newSeq[Gwei](state.validators.len)
+  let previous_epoch = get_previous_epoch(state)
+  if previous_epoch < cfg.PQ_DAS_FORK_EPOCH:
+    return (rewards, penalties)
+
+  let penalty_denominator =
+    cfg.INACTIVITY_SCORE_BIAS * INACTIVITY_PENALTY_QUOTIENT_BELLATRIX
+  for slot_offset in 0 ..< int(SLOTS_PER_EPOCH):
+    let entry = state.audited_slots.item(slot_offset)
+    if not entry.audited:
+      continue
+    for _, idx in get_beacon_committee(
+        state, entry.slot, entry.committee_index, cache):
+      if has_flag(state.previous_epoch_participation[idx],
+          TIMELY_TARGET_FLAG_INDEX) and not state.validators.item(idx).slashed:
+        continue
+      let numerator =
+        state.validators.item(idx).effective_balance.uint64 *
+        state.inactivity_scores.item(idx) *
+        entry.committee_count
+      penalties[idx.int] += Gwei(numerator div penalty_denominator)
+
+  (rewards, penalties)
+
+proc process_rewards_and_penalties*(
+    cfg: RuntimeConfig, state: var pq_das.BeaconState, cache: var StateCache) =
+  if get_current_epoch(state) == GENESIS_EPOCH:
+    return
+
+  var
+    total_rewards = newSeq[Gwei](state.validators.len)
+    total_penalties = newSeq[Gwei](state.validators.len)
+
+  for flag_index in TimelyFlag:
+    let (r, p) = get_flag_index_deltas(cfg, state, flag_index, cache)
+    for i in 0 ..< state.validators.len:
+      total_rewards[i] += r[i]
+      total_penalties[i] += p[i]
+
+  let (ir, ip) = get_inactivity_penalty_deltas(cfg, state, cache)
+  for i in 0 ..< state.validators.len:
+    total_rewards[i] += ir[i]
+    total_penalties[i] += ip[i]
+
+  state.balances.clearCache()
+  for i in 0 ..< state.validators.len:
+    var balance = state.balances.item(i)
+    increase_balance(balance, total_rewards[i])
+    decrease_balance(balance, total_penalties[i])
+    state.balances.asSeq()[i] = balance
+
+func apply_pending_deposit(
+    cfg: RuntimeConfig, state: var pq_das.BeaconState,
+    deposit: PendingDeposit, validator_index: Opt[ValidatorIndex]) =
+  if validator_index.isSome:
+    increase_balance(state, validator_index.get, deposit.amount)
+    return
+
+  # EIP-8365: do not create new 0x00 BLS-credential validators
+  if deposit.withdrawal_credentials.data[0] == BLS_WITHDRAWAL_PREFIX:
+    return
+
+  if deposit.pubkey.blob.toOpenArray(0, 7) == XMSS_DEPOSIT_PREFIX:
+    let
+      xmss_pubkey = xmssPubkeyFromRequest(deposit.pubkey)
+      vrf_root = compute_deposit_vrf_root(deposit)
+    if xmss_pubkey == default(XMSSPubkey) or vrf_root == default(VRFRoot):
+      return
+    for i in 0 ..< state.validators.len:
+      if state.validators.item(i).pq_pubkey == xmss_pubkey:
+        return
+    add_validator_to_registry(
+      state, deposit.pubkey, deposit.withdrawal_credentials, deposit.amount,
+      xmss_pubkey, vrf_root, GENESIS_EPOCH)
+  else:
+    let deposit_data = DepositData(
+      pubkey: deposit.pubkey,
+      withdrawal_credentials: deposit.withdrawal_credentials,
+      amount: deposit.amount, signature: deposit.signature)
+    if verify_deposit_signature(cfg.GENESIS_FORK_VERSION, deposit_data):
+      add_validator_to_registry(
+        state, deposit.pubkey, deposit.withdrawal_credentials, deposit.amount)
+
+func process_pending_deposits*(
+    cfg: RuntimeConfig, state: var pq_das.BeaconState,
+    cache: var StateCache): Result[void, cstring] =
+  let
+    next_epoch = get_current_epoch(state) + 1
+    available_for_processing = state.deposit_balance_to_consume +
+      get_activation_churn_limit(cfg, state, cache)
+    finalized_slot = start_slot(state.finalized_checkpoint.epoch)
+  var
+    processed_amount = 0.Gwei
+    next_deposit_index = 0
+    deposits_to_postpone: seq[PendingDeposit]
+    is_churn_limit_reached = false
+    bsv: ref BucketSortedValidators
+
+  for deposit in state.pending_deposits:
+    if deposit.slot > finalized_slot:
+      break
+    if next_deposit_index >= MAX_PENDING_DEPOSITS_PER_EPOCH:
+      break
+    if bsv.isNil:
+      bsv = sortValidatorBuckets(state.validators.asSeq)
+
+    var
+      is_validator_exited = false
+      is_validator_withdrawn = false
+    let index = findValidatorIndex(state.validators.asSeq, bsv[], deposit.pubkey)
+    if index.isOk:
+      let validator = state.validators.item(index.get)
+      is_validator_exited = validator.exit_epoch < FAR_FUTURE_EPOCH
+      is_validator_withdrawn = validator.withdrawable_epoch < next_epoch
+
+    if is_validator_withdrawn:
+      apply_pending_deposit(cfg, state, deposit, index)
+    elif is_validator_exited:
+      deposits_to_postpone.add deposit
+    else:
+      is_churn_limit_reached =
+        processed_amount + deposit.amount > available_for_processing
+      if is_churn_limit_reached:
+        break
+      processed_amount += deposit.amount
+      let prev_len = state.validators.len
+      apply_pending_deposit(cfg, state, deposit, index)
+      if state.validators.len > prev_len:
+        let last_vidx = state.validators.len - 1
+        if last_vidx >= 0 and last_vidx.int64 <= static(high(ValidatorIndex).int64):
+          bsv[].add last_vidx.ValidatorIndex
+
+    next_deposit_index += 1
+
+  state.pending_deposits =
+    typeof(state.pending_deposits).init(
+      state.pending_deposits.asSeq[next_deposit_index .. ^1] &
+      deposits_to_postpone)
+
+  if is_churn_limit_reached:
+    state.deposit_balance_to_consume =
+      available_for_processing - processed_amount
+  else:
+    state.deposit_balance_to_consume = 0.Gwei
+
+  ok()
+
+func process_builder_pending_payments*(
+    cfg: RuntimeConfig, state: var pq_das.BeaconState,
+    cache: var StateCache): Result[void, cstring] =
+  let previous_epoch = get_previous_epoch(state)
+  if previous_epoch < cfg.PQ_DAS_FORK_EPOCH:
+    let gloas_quorum = get_builder_payment_quorum_threshold(state, cache)
+    for index in 0 ..< min(
+        state.builder_pending_payments.len, int(SLOTS_PER_EPOCH)):
+      let payment = state.builder_pending_payments.item(index)
+      if payment.withdrawal.amount > 0.Gwei and
+          payment.weight.uint64 >= gloas_quorum:
+        if not state.builder_pending_withdrawals.add(payment.withdrawal):
+          return err(
+            "process_builder_pending_payments: couldn't add withdrawal")
+  else:
+    for slot_offset in 0 ..< int(SLOTS_PER_EPOCH):
+      let
+        payment = state.builder_pending_payments.item(slot_offset)
+        entry = state.audited_slots.item(slot_offset)
+      if payment.withdrawal.amount > 0.Gwei and entry.audited:
+        let
+          committee = get_beacon_committee(
+            state, entry.slot, entry.committee_index, cache)
+          committee_balance = get_total_balance(state, committee)
+          quorum =
+            (committee_balance.uint64 * BUILDER_PAYMENT_THRESHOLD_NUMERATOR) div
+              BUILDER_PAYMENT_THRESHOLD_DENOMINATOR
+        if payment.weight.uint64 >= quorum:
+          if not state.builder_pending_withdrawals.add(payment.withdrawal):
+            return err(
+              "process_builder_pending_payments: couldn't add withdrawal")
+
+  staticFor i, 0 ..< SLOTS_PER_EPOCH.int:
+    assign(
+      state.builder_pending_payments.mitem(i),
+      state.builder_pending_payments.item(i + SLOTS_PER_EPOCH))
+    state.builder_pending_payments.mitem(i + SLOTS_PER_EPOCH).reset()
+
+  ok()
+
+func process_effective_balance_updates*(
+    cfg: RuntimeConfig, state: var pq_das.BeaconState) =
+  ## Apply the v1.1 linear legacy BLS effective_balance modifier before standard
+  ## Electra/Gloas hysteresis, resetting unconditionally on pq_activation_epoch.
+  ## `process_registry_updates` and all withdrawal functions remain unmodified.
+  let
+    next_epoch = get_current_epoch(state) + 1
+    factor_bps = cfg.get_bls_effective_balance_factor_bps(next_epoch)
+
+  for vidx in state.validators.vindices:
+    let
+      validator = state.validators.item(vidx)
+      effective_balance = validator.effective_balance
+    var balance = state.balances.item(vidx)
+    if not is_pq_validator(validator, next_epoch):
+      balance = Gwei((balance.uint64 * factor_bps) div BLS_HAIRCUT_SCALE)
+
+    if effective_balance_might_update(balance, effective_balance) or
+        validator.pq_activation_epoch == next_epoch: # Recompute balance on BLS haircut reset
+      let
+        max_effective_balance =
+          get_max_effective_balance(ConsensusFork.PqDas, validator)
+        new_effective_balance = min(
+          balance - balance mod EFFECTIVE_BALANCE_INCREMENT.Gwei,
+          max_effective_balance)
+      if new_effective_balance != effective_balance:
+        state.validators.mitem(vidx).effective_balance = new_effective_balance
+
+func process_audited_slots_reset*(state: var pq_das.BeaconState) =
+  staticFor i, 0 ..< SLOTS_PER_EPOCH.int:
+    state.audited_slots[i] = state.audited_slots.item(i + SLOTS_PER_EPOCH)
+    state.audited_slots[i + SLOTS_PER_EPOCH] = AuditedSlot(
+      slot: Slot(0),
+      committee_index: 0'u64,
+      committee_count: 1'u64,
+      audited: false)
+
+proc process_epoch*(
+    cfg: RuntimeConfig, state: var pq_das.BeaconState,
+    flags: UpdateFlags, cache: var StateCache, info: var altair.EpochInfo):
+    Result[void, cstring] =
+  info.clear()
+  process_justification_and_finalization(state, cache)
+  process_inactivity_updates(cfg, state, cache)
+  process_rewards_and_penalties(cfg, state, cache)
+  ? process_registry_updates(cfg, state, cache)
+  process_slashings(state, get_total_active_balance(state, cache))
+  process_eth1_data_reset(state)
+  ? process_pending_deposits(cfg, state, cache)
+  ? process_pending_consolidations(cfg, state)
+  ? process_builder_pending_payments(cfg, state, cache)
+  process_effective_balance_updates(cfg, state)
+  process_slashings_reset(state)
+  process_randao_mixes_reset(state)
+  ? process_historical_summaries_update(state)
+  process_participation_flag_updates(state)
+  process_audited_slots_reset(state)
+  ? process_proposer_lookahead(state, cache)
+  process_ptc_window(state, cache)
+  ok()
+
+proc compute_unrealized_finality*(
+    state: pq_das.BeaconState): (FinalityCheckpoints, ParticipatingBalances) =
+  let
+    current_epoch = get_current_epoch(state)
+    current_target_balance = get_round_target_balance(
+      state, state.current_round_target_votes)
+    previous_target_balance = get_round_target_balance(
+      state, state.previous_round_target_votes)
+  var total_active_balance = 0.Gwei
+  for v in state.validators:
+    if is_active_validator(v, current_epoch):
+      total_active_balance += v.effective_balance
+  total_active_balance = max(EFFECTIVE_BALANCE_INCREMENT.Gwei, total_active_balance)
+
+  var
+    cache: StateCache
+    epochs_elapsed =
+      if current_epoch.uint64 >= state.current_round_start_epoch.uint64:
+        current_epoch.uint64 - state.current_round_start_epoch.uint64 + 1'u64
+      else:
+        0'u64
+    reached_supermajority = current_target_balance * 3 >= total_active_balance * 2
+    timed_out = epochs_elapsed >= get_max_ffg_round_epochs(state, cache)
+    justified = state.current_justified_checkpoint
+    finalized = state.finalized_checkpoint
+
+  if reached_supermajority or timed_out:
+    let
+      current_round = state.current_ffg_round
+      old_prev_cp = state.previous_justified_checkpoint
+      old_curr_cp = state.current_justified_checkpoint
+      old_prev_round = state.previous_justified_round
+      old_curr_round = state.current_justified_round
+    var bits = (uint8(state.justification_bits) shl 1) and
+      uint8((2 ^ JUSTIFICATION_BITS_LENGTH) - 1)
+    if current_round > 1'u64 and
+        previous_target_balance * 3 >= total_active_balance * 2:
+      justified = Checkpoint(
+        epoch: state.previous_round_start_epoch,
+        root: state.previous_round_target_root)
+      bits.setBit 1
+    if reached_supermajority:
+      justified = Checkpoint(
+        epoch: state.current_round_start_epoch,
+        root: state.current_round_target_root)
+      bits.setBit 0
+    if (bits and 0b1110) == 0b1110 and old_prev_round > 0'u64 and
+        old_prev_round + 3'u64 == current_round:
+      finalized = old_prev_cp
+    if (bits and 0b110) == 0b110 and old_prev_round > 0'u64 and
+        old_prev_round + 2'u64 == current_round:
+      finalized = old_prev_cp
+    if (bits and 0b111) == 0b111 and old_curr_round > 0'u64 and
+        old_curr_round + 2'u64 == current_round:
+      finalized = old_curr_cp
+    if (bits and 0b11) == 0b11 and old_curr_round > 0'u64 and
+        old_curr_round + 1'u64 == current_round:
+      finalized = old_curr_cp
+
+  (FinalityCheckpoints(justified: justified, finalized: finalized),
+   default(ParticipatingBalances))
+
+proc get_attestation_rewards*(
+    cfg: RuntimeConfig, state: var pq_das.BeaconState,
+    cache: var StateCache, flags: UpdateFlags,
+    filter: HashSet[ValidatorIndex]): AttestationRewards =
+  let
+    (sr, sp) = get_flag_index_deltas(cfg, state, TIMELY_SOURCE_FLAG_INDEX, cache)
+    (tr, tp) = get_flag_index_deltas(cfg, state, TIMELY_TARGET_FLAG_INDEX, cache)
+    (hr, hp) = get_flag_index_deltas(cfg, state, TIMELY_HEAD_FLAG_INDEX, cache)
+    (_, ip) = get_inactivity_penalty_deltas(cfg, state, cache)
+  var
+    total_rewards: seq[TotalAttestationReward]
+    ideal_rewards: seq[IdealAttestationReward]
+    effective_balances: HashSet[uint64]
+  for vidx in state.validators.vindices:
+    if filter.len > 0 and vidx notin filter:
+      continue
+    let i = vidx.int
+    total_rewards.add TotalAttestationReward(
+      validator_index: vidx,
+      head: int64(hr[i]) - int64(hp[i]),
+      target: int64(tr[i]) - int64(tp[i]),
+      source: int64(sr[i]) - int64(sp[i]),
+      inactivity: -int64(ip[i]))
+    effective_balances.incl state.validators.item(vidx).effective_balance.uint64
+  for balance in effective_balances:
+    ideal_rewards.add IdealAttestationReward(effective_balance: Gwei(balance))
+  AttestationRewards(ideal_rewards: ideal_rewards, total_rewards: total_rewards)

@@ -434,7 +434,7 @@ proc addTestBlock*(
         "can advance 1")
 
   withState(state):
-    when consensusFork == ConsensusFork.Izar:
+    when consensusFork in {ConsensusFork.Izar, ConsensusFork.PqDas}:
       raiseAssert "PQ test blocks are not supported"
     else:
       ForkedSignedBeaconBlock.init(

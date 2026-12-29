@@ -506,7 +506,7 @@ func nonSlashableDutiesSafe*(consensusFork: ConsensusFork): bool =
   ## leaf.
   ## Two instances of one key would sign different messages with the same
   ## leaf, which exposes the key.
-  consensusFork != ConsensusFork.Izar
+  consensusFork notin {ConsensusFork.Izar, ConsensusFork.PqDas}
 
 proc getValidatorForDuties*(
     pool: ValidatorPool, key: ValidatorPubKey | ValidatorIndex, slot: Slot,
@@ -657,7 +657,7 @@ proc forkIndex(
     static: raiseAssert "Unsupported fork " & $fork
   elif fork == ConsensusFork.Fulu:
     prop.fuluIndex
-  elif fork == ConsensusFork.Gloas or fork == ConsensusFork.Izar:
+  elif fork in {ConsensusFork.Gloas, ConsensusFork.Izar, ConsensusFork.PqDas}:
     prop.gloasIndex
   elif fork == ConsensusFork.Heze:
     debugHezeComment "add hezeIndex to ProvenProperty"
@@ -939,7 +939,8 @@ proc getExecutionPayloadEnvelopeSignature*(v: AttachedValidator, fork: Fork,
                               genesis_validators_root: Eth2Digest,
                               slot: Slot,
                               envelope: gloas.ExecutionPayloadEnvelope |
-                                        heze.ExecutionPayloadEnvelope,
+                                        heze.ExecutionPayloadEnvelope |
+                                        pq_das.PqDasExecutionPayloadEnvelope,
                              ): Future[SignatureResult]
                              {.async: (raises: [CancelledError]).} =
   case v.kind
@@ -949,10 +950,10 @@ proc getExecutionPayloadEnvelopeSignature*(v: AttachedValidator, fork: Fork,
         fork, genesis_validators_root, slot.epoch, envelope,
         v.data.privateKey).toValidatorSig())
   of ValidatorKind.Remote:
-    when typeof(envelope).kind >= ConsensusFork.Heze:
-      debugHezeComment "remote signing of Heze execution payload envelopes"
+    when typeof(envelope).kind in {ConsensusFork.Heze, ConsensusFork.PqDas}:
+      debugHezeComment "remote signing of Heze/PQ-DAS execution payload envelopes"
       SignatureResult.err(
-        "Remote signing of Heze execution payload envelopes not supported")
+        "Remote signing of execution payload envelopes not supported for this fork")
     else:
       await v.signData(
         Web3SignerRequest.init(fork, genesis_validators_root, envelope))
@@ -1443,7 +1444,8 @@ proc getPqPayloadAttestationSignature*(
 
 proc getPqExecutionPayloadEnvelopeSignature*(
     v: AttachedValidator, fork: Fork, genesis_validators_root: Eth2Digest,
-    block_slot: Slot, envelope: PqExecutionPayloadEnvelope):
+    block_slot: Slot,
+    envelope: PqExecutionPayloadEnvelope | PqDasExecutionPayloadEnvelope):
     Future[PqSignatureResult] {.
     async: (raises: [CancelledError], raw: true).} =
   v.xmssSign(

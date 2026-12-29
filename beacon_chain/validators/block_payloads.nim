@@ -532,6 +532,53 @@ func makePqExecutionPayloadEnvelope*(
     beacon_block_root: beacon_block_root,
     parent_beacon_block_root: parent_block_root)
 
+proc decodePqDasExecutionRequests*(
+    raw_execution_requests: seq[seq[byte]]):
+    Result[pq_das.ExecutionRequests, cstring] =
+  ## Decode EIP-7685 execution requests for PQ-DAS (0x00..0x04 plus live
+  ## 148-byte 0x05 validator and 108-byte 0x06 builder PQ registration lists).
+  var requests: pq_das.ExecutionRequests
+  try:
+    for request_type_and_payload in raw_execution_requests:
+      if request_type_and_payload.len == 0:
+        return err("Execution layer empty request")
+      template request_payload(): untyped =
+        request_type_and_payload.toOpenArray(1, request_type_and_payload.len - 1)
+      template decodeInto(field: untyped) =
+        requests.field = SSZ.decode(request_payload, typeof(requests.field))
+
+      case request_type_and_payload[0]
+      of DEPOSIT_REQUEST_TYPE: decodeInto(deposits)
+      of WITHDRAWAL_REQUEST_TYPE: decodeInto(withdrawals)
+      of CONSOLIDATION_REQUEST_TYPE: decodeInto(consolidations)
+      of BUILDER_DEPOSIT_REQUEST_TYPE: decodeInto(builder_deposits)
+      of BUILDER_EXIT_REQUEST_TYPE: decodeInto(builder_exits)
+      of VALIDATOR_PQ_REGISTRATION_REQUEST_TYPE:
+        if request_payload.len mod 148 != 0:
+          return err("Invalid validator PQ registration request length")
+        decodeInto(validator_pq_registrations)
+      of BUILDER_PQ_REGISTRATION_REQUEST_TYPE:
+        if request_payload.len mod 108 != 0:
+          return err("Invalid builder PQ registration request length")
+        decodeInto(builder_pq_registrations)
+      else:
+        return err("Execution layer invalid request type")
+    ok requests
+  except SerializationError:
+    err("Failed to deserialize PQ-DAS execution requests")
+
+func makePqDasExecutionPayloadEnvelope*(
+    eps: gloas.ExecutionPayloadForSigning,
+    execution_requests: pq_das.ExecutionRequests,
+    beacon_block_root: Eth2Digest,
+    parent_block_root: Eth2Digest): PqDasExecutionPayloadEnvelope =
+  PqDasExecutionPayloadEnvelope(
+    payload: eps.executionPayload,
+    execution_requests: execution_requests,
+    builder_index: BUILDER_INDEX_SELF_BUILD,
+    beacon_block_root: beacon_block_root,
+    parent_beacon_block_root: parent_block_root)
+
 # https://github.com/ethereum/consensus-specs/blob/v1.7.3/specs/izar/validator.md#signed-execution-payload-bid
 func makePqSelfBuildBid*(
     eps: gloas.ExecutionPayloadForSigning,
@@ -612,6 +659,77 @@ proc getPqExecutionPayload*(
       return Opt.none((gloas.ExecutionPayloadForSigning, izar.ExecutionRequests))
 
   info "Received engine payload",
+    slot, value = shortLog(eps.blockValue),
+    payload = shortLog(eps.executionPayload)
+
+  Opt.some((eps, requests))
+
+func makePqDasSelfBuildBid*(
+    eps: gloas.ExecutionPayloadForSigning,
+    execution_requests: pq_das.ExecutionRequests,
+    parentBlockRoot: Eth2Digest, slot: Slot): pq_das.SignedExecutionPayloadBid =
+  ## For PQ-DAS self-builds, the signature MUST be the empty 0-byte
+  ## `ConsensusSignature()` and `bid.value` MUST be zero.
+  pq_das.SignedExecutionPayloadBid(
+    message: gloas.ExecutionPayloadBid(
+      parent_block_hash: eps.executionPayload.parent_hash,
+      parent_block_root: parentBlockRoot,
+      block_hash: eps.executionPayload.block_hash,
+      prev_randao: eps.executionPayload.prev_randao,
+      fee_recipient: eps.executionPayload.fee_recipient,
+      gas_limit: eps.executionPayload.gas_limit,
+      builder_index: BUILDER_INDEX_SELF_BUILD,
+      slot: slot,
+      value: 0.Gwei,
+      execution_payment: 0.Gwei,
+      blob_kzg_commitments: eps.kzg_commitments,
+      execution_requests_root: hash_tree_root(execution_requests)),
+    signature: default(ConsensusSignature))
+
+proc getPqDasExecutionPayload*(
+    node: BeaconNode, head: BlockRef, state: pq_das.HashedBeaconState,
+    validator_index: ValidatorIndex, validator_pubkey: ValidatorPubKey,
+    should_extend_payload: bool
+): Future[Opt[(gloas.ExecutionPayloadForSigning, pq_das.ExecutionRequests)]] {.
+    async: (raises: [CancelledError]).} =
+  let
+    slot = state.data.slot
+    feeRecipient = node.consensusManager[].getFeeRecipient(
+      validator_pubkey, Opt.some(validator_index), slot.epoch)
+    beaconHead = node.attestationPool[].getBeaconHead(head)
+    executionHead =
+      if should_extend_payload:
+        proposalExecutionHead(state.data)
+      else:
+        state.data.latest_execution_payload_bid.parent_block_hash
+    timestamp = node.dag.timeParams.compute_timestamp_at_slot(state.data, slot)
+    withdrawals =
+      if should_extend_payload:
+        get_expected_withdrawals(state.data).withdrawals
+      else:
+        state.data.payload_expected_withdrawals.asSeq()
+
+  let
+    fcState = ForkchoiceStateV1.init(
+      executionHead, beaconHead.safeExecutionBlockHash,
+      beaconHead.finalizedExecutionBlockHash)
+    attributes = PayloadAttributesV4.init(
+      timestamp, get_randao_mix(state.data, slot.epoch), feeRecipient,
+      withdrawals, beaconHead.blck.bid.root, slot,
+      node.consensusManager[].getGasLimit(validator_pubkey))
+    payloadCutoff = node.beaconClock.fromNow(
+      slot.start_beacon_time(node.dag.timeParams) +
+      node.dag.timeParams.attestationSlotOffsetGloas -
+      PQ_BLOCK_PROPAGATION_TIME).durationOrZero
+    eps = (await node.elManager.getPayload(
+        gloas.ExecutionPayloadForSigning, fcState, attributes,
+        max(GETPAYLOAD_DEADLINE, payloadCutoff))).valueOr:
+      return Opt.none((gloas.ExecutionPayloadForSigning, pq_das.ExecutionRequests))
+    requests = decodePqDasExecutionRequests(eps.executionRequests).valueOr:
+      warn "Cannot decode PQ-DAS payload requests from engine", slot, err = error
+      return Opt.none((gloas.ExecutionPayloadForSigning, pq_das.ExecutionRequests))
+
+  info "Received PQ-DAS engine payload",
     slot, value = shortLog(eps.blockValue),
     payload = shortLog(eps.executionPayload)
 
@@ -1164,7 +1282,7 @@ proc selectBestBid*(
 
 proc selectBestBidFromRequests*(
     node: BeaconNode,
-    stateBuilders: HashSeq[Builder],
+    stateBuilders: HashSeq[Builder] | HashSeq[PqDasBuilder],
     builderConfig: gloas_mev.BuilderConfig | ResolvedBuilderConfig,
     engineBlockValue: Wei,
     poolBid: Opt[gloas.SignedExecutionPayloadBid],
@@ -1215,7 +1333,22 @@ proc getParentExecutionRequests*(
     # execution requests.
     return ok(default(consensusFork.ExecutionRequests))
 
-  when consensusFork == ConsensusFork.Izar:
+  when consensusFork == ConsensusFork.PqDas:
+    if parentEpoch >= node.dag.cfg.PQ_DAS_FORK_EPOCH:
+      let envelope = ? node.dag.db.getExecutionPayloadEnvelope(
+        ConsensusFork.PqDas, parentId.root)
+      ok(envelope.message.execution_requests)
+    else:
+      let envelope = ? node.dag.db.getExecutionPayloadEnvelope(
+        ConsensusFork.Gloas, parentId.root)
+      template requests: untyped = envelope.message.execution_requests
+      ok(pq_das.ExecutionRequests(
+        deposits: requests.deposits,
+        withdrawals: requests.withdrawals,
+        consolidations: requests.consolidations,
+        builder_deposits: requests.builder_deposits,
+        builder_exits: requests.builder_exits))
+  elif consensusFork == ConsensusFork.Izar:
     if parentEpoch >= node.dag.cfg.IZAR_FORK_EPOCH:
       let envelope = ? node.dag.db.getExecutionPayloadEnvelope(
         ConsensusFork.Izar, parentId.root)

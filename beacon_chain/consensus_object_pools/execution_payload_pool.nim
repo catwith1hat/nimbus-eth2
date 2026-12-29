@@ -100,7 +100,7 @@ proc addBid*(
 
 proc addBid*(
     pool: var ExecutionPayloadBidPool,
-    signedBid: izar.SignedExecutionPayloadBid,
+    signedBid: izar.SignedExecutionPayloadBid | pq_das.SignedExecutionPayloadBid,
     payloadAvailability: PayloadAvailability,
     wallTime: BeaconTime) =
   ## The pool tells which bids have been seen, for which the message is

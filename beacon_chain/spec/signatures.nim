@@ -27,7 +27,7 @@
 ## functions.
 
 import
-  ./datatypes/[phase0, altair, bellatrix, izar], ./helpers, ./eth2_merkleization
+  ./datatypes/[phase0, altair, bellatrix, izar, pq_das], ./helpers, ./eth2_merkleization
 
 from ./datatypes/capella import BLSToExecutionChange, SignedBLSToExecutionChange
 
@@ -485,7 +485,8 @@ func compute_execution_payload_envelope_signing_root*(
     msg: gloas.ExecutionPayloadEnvelope |
          gloas.TrustedExecutionPayloadEnvelope |
          heze.ExecutionPayloadEnvelope | heze.TrustedExecutionPayloadEnvelope |
-         PqExecutionPayloadEnvelope | PqTrustedExecutionPayloadEnvelope):
+         PqExecutionPayloadEnvelope | PqTrustedExecutionPayloadEnvelope |
+         PqDasExecutionPayloadEnvelope | PqDasTrustedExecutionPayloadEnvelope):
     Eth2Digest =
   let
     domain = get_domain(
@@ -494,7 +495,8 @@ func compute_execution_payload_envelope_signing_root*(
 
 func get_execution_payload_envelope_signature*(
     fork: Fork, genesis_validators_root: Eth2Digest, epoch: Epoch,
-    msg: gloas.ExecutionPayloadEnvelope | heze.ExecutionPayloadEnvelope,
+    msg: gloas.ExecutionPayloadEnvelope | heze.ExecutionPayloadEnvelope |
+         PqDasExecutionPayloadEnvelope,
     privkey: ValidatorPrivKey): CookedSig =
   let signing_root = compute_execution_payload_envelope_signing_root(
     fork, genesis_validators_root, epoch, msg)
@@ -699,3 +701,177 @@ func verify_proposer_preferences_signature*(
     fork, genesis_validators_root, data)
   {.noSideEffect.}:
     verifyAnyLeaf(pubkey, signing_root.data, signature)
+
+# PQ-DAS dual-mode BLS / leanXMSS / VRF helpers
+
+func is_valid_vrf_proof*(
+    state: pq_das.BeaconState, validator_index: ValidatorIndex,
+    slot: Slot, proof: VRFProofArray): bool =
+  if validator_index.uint64 >= state.validators.lenu64:
+    return false
+  verifyVrfProof(state.validators.item(validator_index).vrf_root, slot.uint64, proof)
+
+proc verify_validator_signature*[T](
+    state: pq_das.BeaconState,
+    validator_index: uint64,
+    epoch: Epoch,
+    ssz_object: T,
+    domain_type: DomainType,
+    signature: ConsensusSignature): bool =
+  if validator_index >= state.validators.lenu64:
+    return false
+  let
+    validator = state.validators.item(validator_index)
+    domain = get_domain(
+      state.fork, domain_type, epoch, state.genesis_validators_root)
+    signing_root = compute_signing_root(ssz_object, domain)
+  if is_pq_validator(validator, epoch):
+    let xmssSig = signature.toXmssSignature().valueOr:
+      return false
+    {.noSideEffect.}:
+      verifyAnyLeaf(validator.pq_pubkey, signing_root.data, xmssSig)
+  else:
+    let blsSig = signature.toValidatorSig().valueOr:
+      return false
+    blsVerify(validator.pubkey, signing_root.data, blsSig)
+
+proc verify_builder_signature*[T](
+    state: pq_das.BeaconState,
+    builder_index: uint64,
+    epoch: Epoch,
+    ssz_object: T,
+    domain_type: DomainType,
+    signature: ConsensusSignature): bool =
+  if builder_index >= state.builders.lenu64:
+    return false
+  let
+    builder = state.builders.item(builder_index)
+    domain = get_domain(
+      state.fork, domain_type, epoch, state.genesis_validators_root)
+    signing_root = compute_signing_root(ssz_object, domain)
+  if is_pq_builder(builder, epoch):
+    let xmssSig = signature.toXmssSignature().valueOr:
+      return false
+    {.noSideEffect.}:
+      verifyAnyLeaf(builder.pq_pubkey, signing_root.data, xmssSig)
+  else:
+    let blsSig = signature.toValidatorSig().valueOr:
+      return false
+    blsVerify(builder.pubkey, signing_root.data, blsSig)
+
+proc verify_voluntary_exit_signature*(
+    cfg: RuntimeConfig,
+    state: pq_das.BeaconState,
+    signed_voluntary_exit: PqDasSignedVoluntaryExit): bool =
+  let
+    voluntary_exit = signed_voluntary_exit.message
+    validator_index = voluntary_exit.validator_index
+  if validator_index >= state.validators.lenu64:
+    return false
+  let
+    validator = state.validators.item(validator_index)
+    signature = signed_voluntary_exit.signature
+  if is_pq_validator(validator, state.slot.epoch):
+    let xmssSig = signature.toXmssSignature().valueOr:
+      return false
+    let
+      domain = compute_domain(
+        DOMAIN_VOLUNTARY_EXIT, cfg.PQ_DAS_FORK_VERSION,
+        state.genesis_validators_root)
+      signing_root = compute_signing_root(voluntary_exit, domain)
+    {.noSideEffect.}:
+      verifyAnyLeaf(validator.pq_pubkey, signing_root.data, xmssSig)
+  else:
+    let blsSig = signature.toValidatorSig().valueOr:
+      return false
+    let
+      domain = compute_domain(
+        DOMAIN_VOLUNTARY_EXIT, cfg.CAPELLA_FORK_VERSION,
+        state.genesis_validators_root)
+      signing_root = compute_signing_root(voluntary_exit, domain)
+    blsVerify(validator.pubkey, signing_root.data, blsSig)
+
+proc verify_pq_das_block_signature*(
+    state: pq_das.BeaconState,
+    signed_block: pq_das.SignedBeaconBlock): bool =
+  verify_validator_signature(
+    state,
+    signed_block.message.proposer_index,
+    signed_block.message.slot.epoch,
+    signed_block.message,
+    DOMAIN_BEACON_PROPOSER,
+    signed_block.signature)
+
+proc verify_pq_das_execution_payload_bid_signature*(
+    state: pq_das.BeaconState,
+    signed_bid: pq_das.SignedExecutionPayloadBid): bool =
+  verify_builder_signature(
+    state,
+    signed_bid.message.builder_index,
+    state.slot.epoch,
+    signed_bid.message,
+    DOMAIN_BEACON_BUILDER,
+    signed_bid.signature)
+
+proc verify_pq_das_execution_payload_envelope_signature*(
+    state: pq_das.BeaconState,
+    signed_envelope: PqDasSignedExecutionPayloadEnvelope): bool =
+  let
+    epoch = state.slot.epoch
+    builder_index = signed_envelope.message.builder_index
+  if builder_index == BUILDER_INDEX_SELF_BUILD:
+    verify_validator_signature(
+      state,
+      state.latest_block_header.proposer_index,
+      epoch,
+      signed_envelope.message,
+      DOMAIN_BEACON_BUILDER,
+      signed_envelope.signature)
+  else:
+    verify_builder_signature(
+      state,
+      builder_index,
+      epoch,
+      signed_envelope.message,
+      DOMAIN_BEACON_BUILDER,
+      signed_envelope.signature)
+
+func get_pq_das_voluntary_exit_signature*(
+    cfg: RuntimeConfig,
+    genesis_validators_root: Eth2Digest,
+    voluntary_exit: VoluntaryExit,
+    privkey: ValidatorPrivKey): ConsensusSignature =
+  let
+    domain = compute_domain(
+      DOMAIN_VOLUNTARY_EXIT, cfg.CAPELLA_FORK_VERSION, genesis_validators_root)
+    signing_root = compute_signing_root(voluntary_exit, domain)
+  toConsensusSignature(blsSign(privkey, signing_root.data))
+
+func get_pq_das_voluntary_exit_signature*(
+    cfg: RuntimeConfig,
+    genesis_validators_root: Eth2Digest,
+    voluntary_exit: VoluntaryExit,
+    privkey: XMSSSecretKeyRef,
+    leaf_index: uint64): Opt[ConsensusSignature] =
+  let
+    domain = compute_domain(
+      DOMAIN_VOLUNTARY_EXIT, cfg.PQ_DAS_FORK_VERSION, genesis_validators_root)
+    signing_root = compute_signing_root(voluntary_exit, domain)
+    sig = privkey.sign(leaf_index, signing_root.data).valueOr:
+      return Opt.none(ConsensusSignature)
+  Opt.some(toConsensusSignature(sig))
+
+func get_pq_das_attestation_signature*(
+    fork: Fork, genesis_validators_root: Eth2Digest,
+    data: AttestationData, privkey: ValidatorPrivKey): ConsensusSignature =
+  toConsensusSignature(
+    get_attestation_signature(fork, genesis_validators_root, data, privkey))
+
+func get_pq_das_attestation_signature*(
+    fork: Fork, genesis_validators_root: Eth2Digest,
+    data: AttestationData, privkey: XMSSSecretKeyRef,
+    leaf_index: uint64): Opt[ConsensusSignature] =
+  let sig = get_attestation_signature(
+    fork, genesis_validators_root, data, privkey, leaf_index).valueOr:
+    return Opt.none(ConsensusSignature)
+  Opt.some(toConsensusSignature(sig))

@@ -226,7 +226,8 @@ func deleteLightClientData*(dag: ChainDAGRef, bid: BlockId) =
   dag.lcDataStore.cache.data.del bid
 
 func lightClientHeader(
-    blck: izar.TrustedSignedBeaconBlock): ForkedLightClientHeader =
+    blck: izar.TrustedSignedBeaconBlock | pq_das.TrustedSignedBeaconBlock):
+    ForkedLightClientHeader =
   default(ForkedLightClientHeader)
 
 func lightClientHeader(
@@ -249,7 +250,9 @@ proc getExistingLightClientHeader(
 
   default(ForkedLightClientHeader)
 
-func sync_aggregate(blck: izar.TrustedSignedBeaconBlock): SyncAggregate =
+func sync_aggregate(
+    blck: izar.TrustedSignedBeaconBlock | pq_das.TrustedSignedBeaconBlock):
+    SyncAggregate =
   default(SyncAggregate)
 
 func sync_aggregate(
@@ -848,7 +851,7 @@ proc initLightClientUpdateForPeriod(
       withForkyUpdate(update):
         when lcDataFork > LightClientDataFork.None:
           # A pre-Altair finalized block has a header too; PQ blocks do not
-          when consensusFork != ConsensusFork.Izar and
+          when consensusFork notin {ConsensusFork.Izar, ConsensusFork.PqDas} and
               lcDataFork >= lcDataForkAtConsensusFork(consensusFork):
             forkyUpdate.finalized_header =
               forkyBlck.toLightClientHeader(lcDataFork)

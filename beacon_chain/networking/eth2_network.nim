@@ -919,7 +919,16 @@ template gossipMaxSize(cfg: RuntimeConfig, T: untyped): uint32 =
     static:
       doAssert MaxSignedBidSizeIzar <= MAX_PAYLOAD_SIZE
     MaxSignedBidSizeIzar.uint32
-  elif T is izar.SignedBeaconBlock or T is PqSignedExecutionPayloadEnvelope:
+  elif T is izar.SignedBeaconBlock or T is PqSignedExecutionPayloadEnvelope or
+       T is pq_das.SignedBeaconBlock or
+       T is PqDasSignedExecutionPayloadEnvelope or
+       T is pq_das.AttesterSlashing or
+       T is pq_das.SignedExecutionPayloadBid or
+       T is PqDasProposerSlashing or
+       T is PqDasSignedVoluntaryExit or
+       T is PqDasSingleAttestation or
+       T is PqDasPayloadAttestationMessage or
+       T is PqDasSignedProposerPreferences:
     MAX_PAYLOAD_SIZE.uint32
   elif T is bellatrix.SignedBeaconBlock or T is capella.SignedBeaconBlock or
        T is deneb.SignedBeaconBlock or T is electra.SignedBeaconBlock or
@@ -2551,7 +2560,7 @@ proc recallGossipId(topic: string, data: openArray[byte]): seq[byte] =
 func gossipMsgKind(T: type): GossipMsgKind {.compileTime.} =
   when T is ForkySignedBeaconBlock: GossipMsgKind.BeaconBlock
   elif T is AnySignedExecutionPayloadEnvelope: GossipMsgKind.Envelope
-  elif T is SingleAttestation | PqSingleAttestation:
+  elif T is SingleAttestation | PqSingleAttestation | PqDasSingleAttestation:
     GossipMsgKind.SingleAttestation
   else: GossipMsgKind.Other
 
@@ -3175,8 +3184,18 @@ proc broadcastAttestation*(
     topic = getAttestationTopic(forkPrefix, subnet_id)
   node.broadcast(topic, attestation, info)
 
+proc broadcastAttestation*(
+    node: Eth2Node, subnet_id: uint64,
+    attestation: PqDasSingleAttestation,
+    info: GossipPublishInfo = nil):
+    Future[SendResult] {.async: (raises: [CancelledError], raw: true).} =
+  let
+    forkPrefix = node.forkDigestAtEpoch(node.getWallEpoch)
+    topic = getAttestationTopic(forkPrefix, subnet_id)
+  node.broadcast(topic, attestation, info)
+
 proc broadcastVoluntaryExit*(
-    node: Eth2Node, exit: SignedVoluntaryExit):
+    node: Eth2Node, exit: SignedVoluntaryExit | PqDasSignedVoluntaryExit):
     Future[SendResult] {.async: (raises: [CancelledError], raw: true).} =
   let topic = getVoluntaryExitsTopic(node.forkDigestAtEpoch(node.getWallEpoch))
   node.broadcast(topic, exit)
@@ -3184,14 +3203,16 @@ proc broadcastVoluntaryExit*(
 proc broadcastAttesterSlashing*(
     node: Eth2Node,
     slashing:
-      electra.AttesterSlashing | gloas.AttesterSlashing | izar.AttesterSlashing):
+      electra.AttesterSlashing | gloas.AttesterSlashing |
+      izar.AttesterSlashing | pq_das.AttesterSlashing):
     Future[SendResult] {.async: (raises: [CancelledError], raw: true).} =
   let topic = getAttesterSlashingsTopic(
     node.forkDigestAtEpoch(node.getWallEpoch))
   node.broadcast(topic, slashing)
 
 proc broadcastProposerSlashing*(
-    node: Eth2Node, slashing: ProposerSlashing | PqProposerSlashing):
+    node: Eth2Node,
+    slashing: ProposerSlashing | PqProposerSlashing | PqDasProposerSlashing):
     Future[SendResult] {.async: (raises: [CancelledError], raw: true).} =
   let topic = getProposerSlashingsTopic(
     node.forkDigestAtEpoch(node.getWallEpoch))
@@ -3278,7 +3299,8 @@ proc broadcastLightClientOptimisticUpdate*(
 
 proc broadcastPayloadAttestationMessage*(
     node: Eth2Node,
-    msg: PayloadAttestationMessage | PqPayloadAttestationMessage):
+    msg: PayloadAttestationMessage | PqPayloadAttestationMessage |
+         PqDasPayloadAttestationMessage):
     Future[SendResult] {.async: (raises: [CancelledError], raw: true).} =
   let
     contextEpoch = msg.data.slot.epoch
@@ -3298,7 +3320,8 @@ proc broadcastExecutionPayloadEnvelope*(
 
 proc broadcastProposerPreferences*(
     node: Eth2Node,
-    msg: SignedProposerPreferences | PqSignedProposerPreferences):
+    msg: SignedProposerPreferences | PqSignedProposerPreferences |
+         PqDasSignedProposerPreferences):
     Future[SendResult] {.async: (raises: [CancelledError], raw: true).} =
   let
     contextEpoch = msg.message.proposal_slot.epoch
@@ -3307,7 +3330,9 @@ proc broadcastProposerPreferences*(
   node.broadcast(topic, msg)
 
 proc broadcastExecutionPayloadBid*(
-    node: Eth2Node, signedBid: gloas.SignedExecutionPayloadBid):
+    node: Eth2Node,
+    signedBid: gloas.SignedExecutionPayloadBid |
+               pq_das.SignedExecutionPayloadBid):
     Future[SendResult] {.async: (raises: [CancelledError], raw: true).} =
   let
     contextEpoch = signedBid.message.slot.epoch

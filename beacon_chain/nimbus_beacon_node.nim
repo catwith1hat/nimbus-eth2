@@ -350,6 +350,8 @@ func getVanityLogs(stdoutKind: StdoutLogKind): VanityLogs =
 func getVanityMascot(consensusFork: ConsensusFork): string =
   debugHezeComment "don't know vanity mascot yet"
   case consensusFork
+  of ConsensusFork.PqDas:
+    "🛡️"
   of ConsensusFork.Heze:
     "?"
   of ConsensusFork.Izar:
@@ -595,6 +597,7 @@ proc initFullNode(
     executionPayloadBidPool = newClone(ExecutionPayloadBidPool.init(dag))
     payloadAttestationPool = newClone(PayloadAttestationPool.init(dag))
     pqAttestationPool = newClone(PqAttestationPool.init(dag))
+    pqDasAttestationPool = newClone(PqDasAttestationPool.init())
     validatorCustody = ValidatorCustodyRef.init(
       node.config, node.network, dag)
 
@@ -700,6 +703,8 @@ proc initFullNode(
   node.payloadAttestationPool = payloadAttestationPool
   node.pqAttestationPool = pqAttestationPool
   node.processor.pqAttestationPool = pqAttestationPool
+  node.pqDasAttestationPool = pqDasAttestationPool
+  node.processor.pqDasAttestationPool = pqDasAttestationPool
   node.batchVerifier = batchVerifier
   node.blockProcessor = blockProcessor
   node.consensusManager = consensusManager
@@ -937,7 +942,8 @@ proc init*(
     validatorPool = newClone(ValidatorPool.init(
       slashingProtectionDB, config.doppelgangerDetection))
 
-  if metadata.cfg.IZAR_FORK_EPOCH != FAR_FUTURE_EPOCH:
+  if metadata.cfg.IZAR_FORK_EPOCH != FAR_FUTURE_EPOCH or
+      metadata.cfg.PQ_DAS_FORK_EPOCH != FAR_FUTURE_EPOCH:
     validatorPool[].pqTaskpool = taskpool
     validatorPool[].pqTreeCachePath =
       config.validatorsDir() / PqTreeCacheName
@@ -1318,6 +1324,18 @@ proc addPqMessageHandlers(
     getProposerPreferencesTopic(forkDigest),
     getProposerPreferencesTopicParams(node.dag.timeParams))
 
+proc addPqDasMessageHandlers(
+    node: BeaconNode, forkDigest: ForkDigest, slot: Slot) =
+  ## PQ-DAS drops aggregates and sync committees, but keeps `voluntary_exit`
+  ## and `bls_to_execution_change` alongside ePBS topics.
+  node.addPqMessageHandlers(forkDigest, slot)
+  node.network.subscribe(
+    getVoluntaryExitsTopic(forkDigest),
+    getVoluntaryExitTopicParams(node.dag.timeParams))
+  node.network.subscribe(
+    getBlsToExecutionChangeTopic(forkDigest),
+    getBlsToExecutionChangeTopicParams(node.dag.timeParams))
+
 proc removeAltairMessageHandlers(node: BeaconNode, forkDigest: ForkDigest) =
   node.removePhase0MessageHandlers(forkDigest)
 
@@ -1356,6 +1374,20 @@ proc removePqMessageHandlers(node: BeaconNode, forkDigest: ForkDigest) =
   node.network.unsubscribe(getProposerSlashingsTopic(forkDigest))
   node.network.unsubscribe(getAttesterSlashingsTopic(forkDigest))
   for subnet_id in SubnetId:
+    node.network.unsubscribe(getAttestationTopic(forkDigest, subnet_id))
+  node.consensusManager[].actionTracker.subscribedSubnets.reset()
+  for i in node.lastColumnCustodyIndices:
+    node.network.unsubscribe(getDataColumnSidecarTopic(forkDigest, i))
+  node.network.unsubscribe(getPayloadAttestationMessageTopic(forkDigest))
+  node.network.unsubscribe(getProposerPreferencesTopic(forkDigest))
+
+proc removePqDasMessageHandlers(node: BeaconNode, forkDigest: ForkDigest) =
+  node.network.unsubscribe(getExecutionPayloadBidTopic(forkDigest))
+  node.network.unsubscribe(getProposerSlashingsTopic(forkDigest))
+  node.network.unsubscribe(getAttesterSlashingsTopic(forkDigest))
+  node.network.unsubscribe(getVoluntaryExitsTopic(forkDigest))
+  node.network.unsubscribe(getBlsToExecutionChangeTopic(forkDigest))
+  for subnet_id in 0'u64 ..< PQ_DAS_SUBNET_COUNT:
     node.network.unsubscribe(getAttestationTopic(forkDigest, subnet_id))
   node.consensusManager[].actionTracker.subscribedSubnets.reset()
   for i in node.lastColumnCustodyIndices:
@@ -1460,7 +1492,7 @@ proc updateGossipStatus(node: BeaconNode, slot: Slot) {.async.} =
     TOPIC_SUBSCRIBE_THRESHOLD_SLOTS = 64
     HYSTERESIS_BUFFER = 16
 
-  static: doAssert high(ConsensusFork) == ConsensusFork.Izar
+  static: doAssert high(ConsensusFork) == ConsensusFork.PqDas
 
   let
     head = node.dag.head
@@ -1540,7 +1572,8 @@ proc updateGossipStatus(node: BeaconNode, slot: Slot) {.async.} =
     removeFuluMessageHandlers,
     removeGloasMessageHandlers,
     removeGloasMessageHandlers,    # heze (gloas handlers, different forkDigest)
-    removePqMessageHandlers
+    removePqMessageHandlers,
+    removePqDasMessageHandlers
   ]
 
   for gossipEpoch in oldGossipEpochs:
@@ -1558,7 +1591,8 @@ proc updateGossipStatus(node: BeaconNode, slot: Slot) {.async.} =
     addFuluMessageHandlers,
     addGloasMessageHandlers,
     addGloasMessageHandlers,    # heze (gloas handlers, different forkDigest)
-    addPqMessageHandlers
+    addPqMessageHandlers,
+    addPqDasMessageHandlers
   ]
 
   for gossipEpoch in newGossipEpochs:
@@ -1664,6 +1698,7 @@ proc onSlotEnd(node: BeaconNode, slot: Slot) {.async.} =
 
   node.syncCommitteeMsgPool[].pruneData(slot)
   node.pqAttestationPool[].prune(slot)
+  node.pqDasAttestationPool[].prune(slot)
   if slot.is_epoch:
     node.dynamicFeeRecipientsStore[].pruneOldMappings(slot.epoch)
 
@@ -1866,6 +1901,10 @@ proc onSlotStart(node: BeaconNode, wallTime: BeaconTime,
         wallSlot:
     # May have been produced a moment before its slot: kept through it
     reset(node.pqProducedPayload)
+  if node.pqDasProducedPayload.isSome and
+      node.pqDasProducedPayload.get.signed_execution_payload_envelope.slot <
+        wallSlot:
+    reset(node.pqDasProducedPayload)
 
   block:
     logScope:
@@ -2118,6 +2157,109 @@ proc installPqMessageValidators(node: BeaconNode, digest: ForkDigest) =
       toValidationResult(
         node.processor[].processExecutionPayloadBid(signedBid)))
 
+proc installPqDasMessageValidators(node: BeaconNode, digest: ForkDigest) =
+  # beacon_block
+  node.network.addValidator(
+    getBeaconBlocksTopic(digest), proc (
+      signedBlock: pq_das.SignedBeaconBlock, src: PeerId): ValidationResult =
+      let res = toValidationResult(
+        node.processor[].processSignedBeaconBlock(
+          MsgSource.gossip, signedBlock))
+      if res == ValidationResult.Accept:
+        node.eventBus.blockGossipPeerQueue.emit(
+          EventBeaconBlockGossipPeerObject.init(signedBlock, src))
+      res)
+
+  # execution_payload
+  node.network.addValidator(
+    getExecutionPayloadTopic(digest), proc (
+      signedEnvelope: PqDasSignedExecutionPayloadEnvelope,
+      src: PeerId): ValidationResult =
+      toValidationResult(
+        node.processor[].processExecutionPayloadEnvelope(
+          MsgSource.gossip, signedEnvelope)))
+
+  # payload_attestation_message
+  node.network.addValidator(
+    getPayloadAttestationMessageTopic(digest), proc (
+      message: PqDasPayloadAttestationMessage, src: PeerId): ValidationResult =
+      toValidationResult(
+        node.processor.processPqDasPayloadAttestationMessage(message)))
+
+  # proposer_preferences
+  node.network.addValidator(
+    getProposerPreferencesTopic(digest), proc (
+      signed_preferences: PqDasSignedProposerPreferences,
+      src: PeerId): ValidationResult =
+      toValidationResult(
+        node.processor.processPqDasProposerPreferences(
+          MsgSource.gossip, signed_preferences)))
+
+  # beacon_attestation_{subnet_id} (128 subnets; no aggregates, no sync committees)
+  for it in 0'u64 ..< PQ_DAS_SUBNET_COUNT:
+    closureScope:
+      let subnet_id = it
+      node.network.addValidator(
+        getAttestationTopic(digest, subnet_id), proc (
+          attestation: PqDasSingleAttestation, src: PeerId): ValidationResult =
+          toValidationResult(
+            node.processor.processPqDasAttestation(
+              MsgSource.gossip, attestation, subnet_id,
+              checkSignature = true, checkValidator = false)))
+
+  # data_column_sidecar_{subnet_id}
+  for it in 0'u64 ..< node.dag.cfg.NUMBER_OF_CUSTODY_GROUPS:
+    closureScope:
+      let subnet_id = it
+      node.network.addAsyncValidator(
+        getDataColumnSidecarTopic(digest, subnet_id), proc (
+          dataColumnSidecar: gloas.DataColumnSidecar,
+          src: PeerId
+        ): Future[ValidationResult] {.async: (raises: [CancelledError]).} =
+          return toValidationResult(
+            await node.processor.processDataColumnSidecar(
+              MsgSource.gossip, newClone(dataColumnSidecar), subnet_id)))
+
+  # attester_slashing (live in PQ-DAS)
+  node.network.addValidator(
+    getAttesterSlashingsTopic(digest), proc (
+      attesterSlashing: pq_das.AttesterSlashing, src: PeerId): ValidationResult =
+      toValidationResult(
+        node.processor[].processAttesterSlashing(
+          MsgSource.gossip, attesterSlashing)))
+
+  # proposer_slashing
+  node.network.addValidator(
+    getProposerSlashingsTopic(digest), proc (
+      proposerSlashing: PqDasProposerSlashing, src: PeerId): ValidationResult =
+      toValidationResult(
+        node.processor[].processProposerSlashing(
+          MsgSource.gossip, proposerSlashing)))
+
+  # voluntary_exit (live in PQ-DAS)
+  node.network.addValidator(
+    getVoluntaryExitsTopic(digest), proc (
+      signedExit: PqDasSignedVoluntaryExit, src: PeerId): ValidationResult =
+      toValidationResult(
+        node.processor[].processSignedVoluntaryExit(MsgSource.gossip, signedExit)))
+
+  # bls_to_execution_change (live in PQ-DAS)
+  node.network.addAsyncValidator(
+    getBlsToExecutionChangeTopic(digest), proc (
+      signedChange: SignedBLSToExecutionChange,
+      src: PeerId
+    ): Future[ValidationResult] {.async: (raises: [CancelledError]).} =
+      return toValidationResult(
+        await node.processor.processBlsToExecutionChange(
+          MsgSource.gossip, signedChange)))
+
+  # execution_payload_bid (external builders live in PQ-DAS)
+  node.network.addValidator(
+    getExecutionPayloadBidTopic(digest), proc (
+      signedBid: pq_das.SignedExecutionPayloadBid, src: PeerId): ValidationResult =
+      toValidationResult(
+        node.processor[].processExecutionPayloadBid(signedBid)))
+
 proc installMessageValidators(node: BeaconNode) =
   # These validators stay around the whole time, regardless of which specific
   # subnets are subscribed to during any given epoch.
@@ -2125,7 +2267,10 @@ proc installMessageValidators(node: BeaconNode) =
 
   for fork in ConsensusFork:
     withConsensusFork(fork):
-      when consensusFork == ConsensusFork.Izar:
+      when consensusFork == ConsensusFork.PqDas:
+        for digest in consensusFork.forkDigests(forkDigests[]):
+          node.installPqDasMessageValidators(digest)
+      elif consensusFork == ConsensusFork.Izar:
         for digest in consensusFork.forkDigests(forkDigests[]):
           node.installPqMessageValidators(digest)
       elif consensusFork >= ConsensusFork.Fulu:
@@ -2646,7 +2791,9 @@ when not defined(windows):
     asyncSpawn statusBarUpdatesPollingLoop()
 
 proc checkPqCpuSupport(config: BeaconNodeConf) =
-  if config.loadEth2Network().cfg.IZAR_FORK_EPOCH != FAR_FUTURE_EPOCH:
+  let cfg = config.loadEth2Network().cfg
+  if cfg.IZAR_FORK_EPOCH != FAR_FUTURE_EPOCH or
+      cfg.PQ_DAS_FORK_EPOCH != FAR_FUTURE_EPOCH:
     xmssCpuSupport().isOkOr:
       fatal "Unable to run Izar on this CPU", reason = error
       quit QuitFailure

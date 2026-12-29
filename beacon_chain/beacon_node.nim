@@ -98,6 +98,7 @@ type
     columnReconstructionBackfiller*: ColumnReconstructionBackfillerRef
     attestationPool*: ref AttestationPool
     pqAttestationPool*: ref PqAttestationPool
+    pqDasAttestationPool*: ref PqDasAttestationPool
     syncCommitteeMsgPool*: ref SyncCommitteeMsgPool
     lightClientPool*: ref LightClientPool
     validatorChangePool*: ref ValidatorChangePool
@@ -136,6 +137,7 @@ type
     sentProposerPreferences*: array[2, HashSet[(uint64, Slot)]]
     producedPayloadContents*: Opt[gloas.SignedExecutionPayloadEnvelopeContents]
     pqProducedPayload*: Opt[PqSignedExecutionPayloadEnvelopeContents]
+    pqDasProducedPayload*: Opt[PqDasSignedExecutionPayloadEnvelopeContents]
       ## The unsigned envelope and the blob data of the PQ block last
       ## produced for a validator client
     pqBlockRoutedAt*: Opt[tuple[root: Eth2Digest, at: Moment]]

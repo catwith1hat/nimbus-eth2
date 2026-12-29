@@ -63,8 +63,14 @@ proc verify_block_signature(
     state: ForkyBeaconState, signed_block: SomeForkySignedBeaconBlock):
     Result[void, cstring] =
   when signed_block is izar.SigVerifiedSignedBeaconBlock or
-      signed_block is izar.TrustedSignedBeaconBlock:
+      signed_block is izar.TrustedSignedBeaconBlock or
+      signed_block is pq_das.SigVerifiedSignedBeaconBlock or
+      signed_block is pq_das.TrustedSignedBeaconBlock:
     # XMSS signatures carry no `TrustedSig` marker
+    ok()
+  elif signed_block is pq_das.SignedBeaconBlock:
+    if not verify_pq_das_block_signature(state, signed_block):
+      return err("block: signature verification failed")
     ok()
   else:
     let
@@ -156,6 +162,25 @@ func process_slot*(
   clearBit(
     state.execution_payload_availability,
     (state.slot + 1) mod SLOTS_PER_HISTORICAL_ROOT)
+
+func process_slot*(
+    state: var pq_das.BeaconState, pre_state_root: Eth2Digest) =
+  let slot_index = state.slot mod SLOTS_PER_HISTORICAL_ROOT
+  state.state_roots[slot_index] = pre_state_root
+
+  if state.latest_block_header.state_root == ZERO_HASH:
+    state.latest_block_header.state_root = pre_state_root
+
+  let previous_block_root = hash_tree_root(state.latest_block_header)
+  state.block_roots[slot_index] = previous_block_root
+
+  clearBit(
+    state.execution_payload_availability,
+    (state.slot + 1) mod SLOTS_PER_HISTORICAL_ROOT)
+
+  # Capture the canonical FFG round target root right after slot 0 completes
+  if state.slot == state.current_round_start_epoch.start_slot():
+    state.current_round_target_root = previous_block_root
 
 func clear_epoch_from_cache(cache: var StateCache, epoch: Epoch) =
   cache.total_active_balance.del epoch
@@ -556,6 +581,122 @@ func hasIzarAttestingCandidates(pre: heze.BeaconState): bool =
       return true
   false
 
+func upgrade_to_pq_das*(
+    cfg: RuntimeConfig, pre: gloas.BeaconState, cache: var StateCache):
+    pq_das.BeaconState =
+  ## Direct single-fork upgrade from Gloas to PQ-DAS (skipping Heze & Izar).
+  let epoch = get_current_epoch(pre)
+  var validators = newSeqOfCap[PqDasValidator](pre.validators.len)
+  for v in pre.validators:
+    validators.add PqDasValidator(
+      pubkeyData: v.pubkeyData,
+      withdrawal_credentials: v.withdrawal_credentials,
+      effective_balance: v.effective_balance,
+      slashed: v.slashed,
+      activation_eligibility_epoch: v.activation_eligibility_epoch,
+      activation_epoch: v.activation_epoch,
+      exit_epoch: v.exit_epoch,
+      withdrawable_epoch: v.withdrawable_epoch,
+      pq_pubkey: default(XMSSPubkey),
+      vrf_root: default(VRFRoot),
+      pq_activation_epoch: FAR_FUTURE_EPOCH)
+
+  var builders = newSeqOfCap[PqDasBuilder](pre.builders.len)
+  for b in pre.builders:
+    builders.add PqDasBuilder(
+      pubkey: b.pubkey,
+      version: b.version,
+      execution_address: b.execution_address,
+      balance: b.balance,
+      deposit_epoch: b.deposit_epoch,
+      withdrawable_epoch: b.withdrawable_epoch,
+      pq_pubkey: default(XMSSPubkey),
+      pq_activation_epoch: FAR_FUTURE_EPOCH)
+
+  let
+    empty_participation = newSeq[ParticipationFlags](validators.len)
+    empty_votes = RoundTargetVotes(BitSeq.init(validators.len))
+
+  let post = (ref pq_das.BeaconState)(
+    genesis_time: pre.genesis_time,
+    genesis_validators_root: pre.genesis_validators_root,
+    slot: pre.slot,
+    fork: Fork(
+      previous_version: pre.fork.current_version,
+      current_version: cfg.PQ_DAS_FORK_VERSION,
+      epoch: epoch),
+    latest_block_header: pre.latest_block_header,
+    block_roots: pre.block_roots,
+    state_roots: pre.state_roots,
+    historical_roots: pre.historical_roots,
+    eth1_data: pre.eth1_data,
+    eth1_data_votes: pre.eth1_data_votes,
+    eth1_deposit_index: pre.eth1_deposit_index,
+    validators: HashSeq[PqDasValidator].init(validators),
+    balances: HashSeq[Gwei].init(pre.balances.asSeq),
+    randao_mixes: pre.randao_mixes,
+    slashings: pre.slashings,
+    previous_epoch_participation: empty_participation,
+    current_epoch_participation: empty_participation,
+    justification_bits: default(JustificationBits),
+    previous_justified_checkpoint: pre.previous_justified_checkpoint,
+    current_justified_checkpoint: pre.current_justified_checkpoint,
+    finalized_checkpoint: pre.finalized_checkpoint,
+    inactivity_scores: HashSeq[uint64].init(pre.inactivity_scores.asSeq),
+    latest_block_hash: pre.latest_block_hash,
+    next_withdrawal_index: pre.next_withdrawal_index,
+    next_withdrawal_validator_index: pre.next_withdrawal_validator_index,
+    historical_summaries: pre.historical_summaries,
+    deposit_requests_start_index: pre.deposit_requests_start_index,
+    deposit_balance_to_consume: pre.deposit_balance_to_consume,
+    exit_balance_to_consume: pre.exit_balance_to_consume,
+    earliest_exit_epoch: pre.earliest_exit_epoch,
+    consolidation_balance_to_consume: pre.consolidation_balance_to_consume,
+    earliest_consolidation_epoch: pre.earliest_consolidation_epoch,
+    pending_deposits: HashSeq[PendingDeposit].init(pre.pending_deposits.asSeq),
+    pending_partial_withdrawals: HashSeq[PendingPartialWithdrawal].init(
+      pre.pending_partial_withdrawals.asSeq),
+    pending_consolidations: HashSeq[PendingConsolidation].init(
+      pre.pending_consolidations.asSeq),
+    proposer_lookahead: pre.proposer_lookahead,
+    builders: HashSeq[PqDasBuilder].init(builders),
+    next_withdrawal_builder_index: pre.next_withdrawal_builder_index,
+    execution_payload_availability: pre.execution_payload_availability,
+    builder_pending_payments: pre.builder_pending_payments,
+    builder_pending_withdrawals: HashSeq[BuilderPendingWithdrawal].init(
+      pre.builder_pending_withdrawals.asSeq),
+    latest_execution_payload_bid: pre.latest_execution_payload_bid,
+    payload_expected_withdrawals: HashSeq[Withdrawal].init(
+      pre.payload_expected_withdrawals.asSeq),
+    audited_slots: emptyAuditedSlots(),
+    previous_round_target_votes: empty_votes,
+    current_round_target_votes: empty_votes,
+    current_ffg_round: 1'u64,
+    previous_round_start_epoch: GENESIS_EPOCH,
+    current_round_start_epoch: epoch,
+    previous_round_target_root: ZERO_HASH,
+    current_round_target_root: ZERO_HASH,
+    previous_justified_round: 0'u64,
+    current_justified_round: 0'u64,
+    finalized_round: 0'u64)
+
+  static: doAssert PTC_SIZE_PQ_DAS <= PTC_SIZE
+  for offset in 0 ..< int(SLOTS_PER_EPOCH):
+    for j in 0 ..< int(PTC_SIZE_PQ_DAS):
+      post[].ptc_window.data[offset].data[j] = pre.ptc_window.data[offset].data[j]
+    clearCaches(post[].ptc_window, offset.Limit)
+
+  cache.clear()
+  for offset in int(SLOTS_PER_EPOCH) ..< post[].ptc_window.len:
+    let slot = epoch.start_slot() + uint64(offset - int(SLOTS_PER_EPOCH))
+    clearCaches(post[].ptc_window, offset.Limit)
+    var i = 0
+    for idx in compute_ptc(post[], slot, cache):
+      post[].ptc_window.data[offset].data[i] = uint64(idx)
+      inc i
+
+  post[]
+
 {.push warning[ProveField]:off.}  # https://github.com/nim-lang/Nim/issues/22060
 func maybeUpgradeState*(
     cfg: RuntimeConfig, state: var ForkedHashedBeaconState, cache: var StateCache
@@ -568,7 +709,20 @@ func maybeUpgradeState*(
     # all the forks
     while state.kind < curFork:
       withState(state):
-        when consensusFork == ConsensusFork.Heze:
+        when consensusFork == ConsensusFork.Gloas:
+          if curFork == ConsensusFork.PqDas:
+            let newState =
+              (ref ForkedHashedBeaconState)(kind: ConsensusFork.PqDas)
+            newState[].pqDasData.data =
+              upgrade_to_pq_das(cfg, state.gloasData.data, cache)
+            state = move(newState[])
+          else:
+            const nextFork = succ(consensusFork)
+            let newState = (ref ForkedHashedBeaconState)(kind: nextFork)
+            newState[].forky(nextFork).data =
+              upgrade_to_next(cfg, state.forky(consensusFork).data, cache)
+            state = move(newState[])
+        elif consensusFork == ConsensusFork.Heze:
           if not state.hezeData.data.hasIzarAttestingCandidates():
             return err("upgrade_to_izar: no registered validator is active")
           let newState =
@@ -578,6 +732,8 @@ func maybeUpgradeState*(
           state = move(newState[])
         elif consensusFork == ConsensusFork.Izar:
           raiseAssert "No fork is scheduled after PQ"
+        elif consensusFork == ConsensusFork.PqDas:
+          raiseAssert "No fork is scheduled after PQ-DAS"
         elif consensusFork < high(ConsensusFork):
           const nextFork = succ(consensusFork)
           let newState = (ref ForkedHashedBeaconState)(kind: nextFork)
@@ -952,3 +1108,65 @@ proc makeBeaconBlockWithRewards*(
   blck.state_root = state.root
 
   ok((blck: blck, rewards: rewards))
+
+proc makeBeaconBlockWithRewards*(
+    cfg: RuntimeConfig,
+    state: var pq_das.HashedBeaconState,
+    cache: var StateCache,
+    proposer_index: ValidatorIndex,
+    randao_reveal: RandaoReveal,
+    eth1_data: Eth1Data,
+    graffiti: GraffitiBytes,
+    attestations: seq[pq_das.Attestation],
+    deposits: seq[Deposit],
+    validator_changes: PqDasBeaconBlockValidatorChanges,
+    signed_execution_payload_bid: pq_das.SignedExecutionPayloadBid,
+    parent_execution_requests: pq_das.ExecutionRequests,
+    verificationFlags: UpdateFlags
+): Result[tuple[blck: pq_das.BeaconBlock, rewards: BlockRewards], cstring] =
+  var blck = pq_das.BeaconBlock(
+    slot: state.data.slot,
+    proposer_index: proposer_index.uint64,
+    parent_root: state.latest_block_root,
+    body: pq_das.BeaconBlockBody(
+      randao_reveal: randao_reveal,
+      eth1_data: eth1_data,
+      graffiti: graffiti,
+      proposer_slashings: validator_changes.proposer_slashings,
+      attester_slashings: validator_changes.attester_slashings,
+      attestations: attestations,
+      deposits: deposits,
+      voluntary_exits: validator_changes.voluntary_exits,
+      bls_to_execution_changes: validator_changes.bls_to_execution_changes,
+      signed_execution_payload_bid: signed_execution_payload_bid,
+      parent_execution_requests: parent_execution_requests))
+
+  let rewards = ? process_block(
+    cfg, state.data, blck.asSigVerified(), verificationFlags, cache)
+
+  state.root = hash_tree_root(state.data)
+  blck.state_root = state.root
+
+  ok((blck: blck, rewards: rewards))
+
+proc makeBeaconBlock*(
+    cfg: RuntimeConfig,
+    state: var pq_das.HashedBeaconState,
+    cache: var StateCache,
+    proposer_index: ValidatorIndex,
+    randao_reveal: RandaoReveal,
+    eth1_data: Eth1Data,
+    graffiti: GraffitiBytes,
+    attestations: seq[pq_das.Attestation],
+    deposits: seq[Deposit],
+    validator_changes: PqDasBeaconBlockValidatorChanges,
+    signed_execution_payload_bid: pq_das.SignedExecutionPayloadBid,
+    parent_execution_requests: pq_das.ExecutionRequests,
+    verificationFlags: UpdateFlags
+): Result[pq_das.BeaconBlock, cstring] =
+  ok (
+    ? makeBeaconBlockWithRewards(
+      cfg, state, cache, proposer_index, randao_reveal, eth1_data, graffiti,
+      attestations, deposits, validator_changes, signed_execution_payload_bid,
+      parent_execution_requests, verificationFlags)
+  ).blck

@@ -362,7 +362,7 @@ proc installValidatorApiHandlers*(router: var RestRouter, node: BeaconNode) =
     let optimistic = node.getShufflingOptimistic(
       qepoch.attester_dependent_slot, lookahead.dependent_root)
 
-    if node.dag.cfg.consensusForkAtEpoch(qepoch) >= ConsensusFork.Izar:
+    if node.dag.cfg.consensusForkAtEpoch(qepoch) == ConsensusFork.Izar:
       return RestApiResponse.jsonResponseWRoot(
         node.dag.pqProposerDuties(lookahead.proposers, qepoch),
         lookahead.dependent_root, optimistic)
@@ -599,7 +599,7 @@ proc installValidatorApiHandlers*(router: var RestRouter, node: BeaconNode) =
       optimistic = node.getShufflingOptimistic(
         qepoch.attester_dependent_slot, lookahead.dependent_root)
 
-    if node.dag.cfg.consensusForkAtEpoch(qepoch) >= ConsensusFork.Izar:
+    if node.dag.cfg.consensusForkAtEpoch(qepoch) == ConsensusFork.Izar:
       return RestApiResponse.jsonResponseWRoot(
         node.dag.pqPtcDuties(lookahead.ptcs, qepoch, indexList),
         lookahead.dependent_root, optimistic)
@@ -857,6 +857,80 @@ proc installValidatorApiHandlers*(router: var RestRouter, node: BeaconNode) =
       return RestApiResponse.jsonError(
         Http400, "Eth-Consensus-Version does not match the requested slot")
 
+    if consensusVersion == ConsensusFork.PqDas:
+      # Dual-mode RANDAO reveal: 1,320B VRF proof for PQ-active proposer or
+      # 96B BLS signature for BLS-active proposer.
+      let proposerIsPq =
+        withState(node.dag.headState):
+          when consensusFork == ConsensusFork.PqDas:
+            proposer.uint64 < forkyState.data.validators.lenu64 and
+              is_pq_validator(
+                forkyState.data.validators.item(proposer.uint64), qslot.epoch)
+          else:
+            false
+      let randaoReveal =
+        if proposerIsPq:
+          let proof = decodeString(VRFProof, qrandaoValue).valueOr:
+            return RestApiResponse.jsonError(
+              Http400, InvalidRandaoRevealValue, $error)
+          let proofValid = withState(node.dag.headState):
+            when consensusFork == ConsensusFork.PqDas:
+              is_valid_vrf_proof(forkyState.data, proposer, qslot, proof)
+            else:
+              false
+          if not proofValid:
+            return RestApiResponse.jsonError(Http400, InvalidRandaoRevealValue)
+          toRandaoReveal(proof)
+        else:
+          let qrandao = decodeString(ValidatorSig, qrandaoValue).valueOr:
+            return RestApiResponse.jsonError(
+              Http400, InvalidRandaoRevealValue, $error)
+          if not node.verifyRandao(
+              qslot, proposer, qrandao, qskip_randao_verification):
+            return RestApiResponse.jsonError(Http400, InvalidRandaoRevealValue)
+          toRandaoReveal(qrandao)
+
+      let
+        shouldExtendPayload =
+          node.attestationPool[].forkChoice.should_build_on_full(
+            node.dag, qhead, node.dag.headPayloadFull, qslot)
+        build = (await node.buildPqDasBlock(
+            qhead, shouldExtendPayload, qslot, proposer,
+            default(ValidatorPubKey), randaoReveal, qgraffiti)).valueOr:
+          return RestApiResponse.jsonError(Http500, error)
+        envelope = makePqDasExecutionPayloadEnvelope(
+          build.eps, build.executionRequests, hash_tree_root(build.blck),
+          build.blck.parent_root)
+
+      node.pqDasProducedPayload = Opt.some(
+        PqDasSignedExecutionPayloadEnvelopeContents(
+          signed_execution_payload_envelope:
+            PqDasSignedExecutionPayloadEnvelope(message: envelope),
+          kzg_proofs: build.eps.blobsBundle.proofs,
+          blobs: build.eps.blobsBundle.blobs))
+
+      let response = ProduceBlockResponseV4(
+        data:
+          if qinclude_payload:
+            ForkedProducedBlock(
+              includePayload: true,
+              contents: ForkedProducedBlockContents.init(
+                PqDasProducedBlockContents(
+                  `block`: build.blck,
+                  execution_payload_envelope: envelope,
+                  kzg_proofs: build.eps.blobsBundle.proofs,
+                  blobs: build.eps.blobsBundle.blobs)))
+          else:
+            ForkedProducedBlock(
+              includePayload: false,
+              blck: ForkedBeaconBlock.init(build.blck)),
+        consensusBlockValue: Opt.some(build.consensusValue),
+        executionPayloadValue: Opt.some(build.eps.blockValue),
+        builderUrl: Opt.none(string))
+
+      return RestApiResponse.produceBlockV4Response(
+        response, ConsensusFork.PqDas, contentType, node.hasRestAllowedOrigin)
+
     if consensusVersion == ConsensusFork.Izar:
       if qskip_randao_verification:
         # Every VRF proof is verified
@@ -876,7 +950,7 @@ proc installValidatorApiHandlers*(router: var RestRouter, node: BeaconNode) =
 
     withConsensusFork(consensusVersion):
       when consensusFork >= ConsensusFork.Gloas and
-          consensusFork != ConsensusFork.Izar:
+          consensusFork notin {ConsensusFork.Izar, ConsensusFork.PqDas}:
         let contents = (await node.makeBlockAndMaybeEnvelopeForHeadAndSlot(
             consensusFork, proposer, qrandao, qgraffiti, qhead, qslot,
             qbuilderConfig)).valueOr:
@@ -1061,7 +1135,7 @@ proc installValidatorApiHandlers*(router: var RestRouter, node: BeaconNode) =
 
     let qfork = node.dag.cfg.consensusForkAtEpoch(qslot.epoch)
 
-    if qfork == ConsensusFork.Izar:
+    if qfork in {ConsensusFork.Izar, ConsensusFork.PqDas}:
       # https://github.com/ethereum/consensus-specs/blob/v1.7.3/specs/izar/validator.md#attestation-aggregation
       return RestApiResponse.jsonError(
         Http400, UnsupportedForkError, "PQ attestations are not aggregated")
@@ -1123,7 +1197,7 @@ proc installValidatorApiHandlers*(router: var RestRouter, node: BeaconNode) =
         addDecodedProofs(electra.SignedAggregateAndProof)
       of ConsensusFork.Gloas, ConsensusFork.Heze:
         addDecodedProofs(gloas.SignedAggregateAndProof)
-      of ConsensusFork.Izar:
+      of ConsensusFork.Izar, ConsensusFork.PqDas:
         return RestApiResponse.jsonError(
           Http400, UnsupportedForkError, "PQ attestations are not aggregated")
 

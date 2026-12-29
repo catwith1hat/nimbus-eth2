@@ -87,7 +87,16 @@ proc readChunkPayload*(
       return neterr InvalidContextBytes
 
   withConsensusFork(contextFork):
-    when consensusFork == ConsensusFork.Izar:
+    when consensusFork == ConsensusFork.PqDas:
+      let res = await readChunkPayload(
+        conn, peer, PqDasSignedExecutionPayloadEnvelope)
+      if res.isOk:
+        let contextSlot = res.get.message.slot
+        ? peer.checkContextSlot(consensusFork, contextSlot)
+        return ok newClone(ForkedSignedExecutionPayloadEnvelope.init(res.get))
+      else:
+        return err(res.error)
+    elif consensusFork == ConsensusFork.Izar:
       # PQ envelopes carry XMSS signatures
       let res = await readChunkPayload(
         conn, peer, PqSignedExecutionPayloadEnvelope)

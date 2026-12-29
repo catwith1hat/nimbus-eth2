@@ -199,9 +199,23 @@ func calculate_committee_fraction*(
   let committee_weight = unslashed_active_balance div SLOTS_PER_EPOCH
   (committee_weight * committee_percent) div 100
 
+func calculate_committee_fraction_pq_das*(
+    unslashed_active_balance: Gwei, committee_percent: uint64,
+    committees_per_slot: uint64): Gwei =
+  ## PQ-DAS scales proposer boost and reorg thresholds to ONE audited committee.
+  let
+    s = max(1'u64, committees_per_slot)
+    committee_weight = unslashed_active_balance div (SLOTS_PER_EPOCH * s)
+  (committee_weight * committee_percent) div 100
+
 # https://github.com/ethereum/consensus-specs/blob/v1.7.0-beta.4/specs/phase0/fork-choice.md#compute_proposer_score
-func compute_proposer_score*(unslashed_active_balance: Gwei): Gwei =
-  calculate_committee_fraction(unslashed_active_balance, PROPOSER_SCORE_BOOST)
+func compute_proposer_score*(
+    unslashed_active_balance: Gwei, committees_per_slot = 1'u64): Gwei =
+  if committees_per_slot <= 1'u64:
+    calculate_committee_fraction(unslashed_active_balance, PROPOSER_SCORE_BOOST)
+  else:
+    calculate_committee_fraction_pq_das(
+      unslashed_active_balance, PROPOSER_SCORE_BOOST, committees_per_slot)
 
 func applyScoreChanges*(
     self: var ProtoArray,
@@ -210,7 +224,8 @@ func applyScoreChanges*(
     checkpoints: FinalityCheckpoints,
     justifiedUnslashedActiveBalance: Gwei,
     proposerBoostRoot: Eth2Digest,
-    emptyPreferredRoot: Eth2Digest = ZERO_HASH): FcResult[void] =
+    emptyPreferredRoot: Eth2Digest = ZERO_HASH,
+    committees_per_slot = 1'u64): FcResult[void] =
   ## Iterate backwards through the array, touching all nodes and their parents
   ## and potentially the best-child of each parent.
   #
@@ -284,8 +299,8 @@ func applyScoreChanges*(
       # https://github.com/ethereum/consensus-specs/blob/v1.4.0-beta.3/specs/phase0/fork-choice.md#get_weight
       if  (not proposerBoostRoot.isZero) and proposerBoostRoot == node.bid.root and
           not self.isFullNode(node.bid.root, nodeLogicalIdx):
-        proposerBoostScore =
-          compute_proposer_score(justifiedUnslashedActiveBalance)
+        proposerBoostScore = compute_proposer_score(
+          justifiedUnslashedActiveBalance, committees_per_slot)
         if  nodeDelta >= 0 and
             high(Delta) - nodeDelta < proposerBoostScore.int64:
           return err ForkChoiceError(

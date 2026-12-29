@@ -463,13 +463,6 @@ type
   SomeIndexedAttestation* = IndexedAttestation
   SomeAttesterSlashing* = AttesterSlashing
 
-  AnyValidator* = Validator | PqValidator
-  AnySignedExecutionPayloadEnvelope* =
-    gloas.SignedExecutionPayloadEnvelope |
-    heze.SignedExecutionPayloadEnvelope |
-    PqSignedExecutionPayloadEnvelope
-  AnyBuilder* = gloas.Builder | PqBuilder
-
 func shortLog*(v: SomeBeaconBlock): auto =
   (
     slot: shortLog(v.slot),

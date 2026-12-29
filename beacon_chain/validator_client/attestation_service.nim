@@ -416,7 +416,7 @@ proc produceAndPublishAggregatesV2(
       var res: seq[Future[bool].Raising([CancelledError])]
       for item in aggregateItems:
         withAttestation(attestation):
-          when consensusFork == ConsensusFork.Izar:
+          when consensusFork in {ConsensusFork.Izar, ConsensusFork.PqDas}:
             # PQ attestations are not aggregated
             discard
           elif consensusFork >= ConsensusFork.Gloas:
@@ -622,6 +622,91 @@ proc publishPqAttestations(
     warn "Unable to proceed attestations", slot = slot,
          duties_count = len(duties), reason = exc.getFailureReason()
 
+proc produceAndPublishPqDasAttestations(
+    service: AttestationServiceRef,
+    slot: Slot,
+    duties: seq[DutyAndProof]
+): Future[AttestationData] {.async: (raises: [CancelledError]).} =
+  ## Produce and submit dual-signature `RestPqDasSingleAttestationSubmission`s
+  ## (`bls_signature`, `xmss_signature`, or both). The beacon node selects the
+  ## consensus-active signature using `is_pq_validator(validator, att_epoch)`.
+  let
+    vc = service.client
+    fork = vc.forkAtEpoch(slot.epoch)
+    genesisRoot = vc.beaconGenesis.genesis_validators_root
+    data =
+      try:
+        await vc.produceAttestationData(slot, CommitteeIndex(0),
+                                        vc.getMode()[FnKind.produceAttestationData])
+      except ValidatorApiError as exc:
+        warn "Unable to obtain attestation data", slot = slot,
+             reason = exc.getFailureReason()
+        return default(AttestationData)
+    dataRoot = hash_tree_root(data)
+    ffgRoot = eth2digest(SSZ.encode(
+      (source: data.source, target: data.target)))
+    signingRoot = compute_attestation_signing_root(fork, genesisRoot, data)
+
+  var registered: seq[RegisteredAttestation]
+  for duty in duties:
+    let validator =
+      vc.getValidatorForDuties(duty.data.pubkey, duty.data.slot).valueOr:
+        continue
+    let validator_index =
+      validator.index.expect("duty validator should have index")
+    vc.attachedValidators.slashingProtection.registerPqDasAttestation(
+      validator_index, validator.pubkey, data.slot.epoch,
+      data.source.epoch, data.target.epoch, dataRoot, ffgRoot,
+      signingRoot).isOkOr:
+        warn "PQ-DAS slashing protection activated",
+          validator = validatorLog(validator),
+          badVoteDetails = $error
+        continue
+    registered.add RegisteredAttestation(
+      validator: validator,
+      validator_index: validator_index,
+      committee_index: duty.data.committee_index,
+      index_in_committee: duty.data.validator_committee_index,
+      committee_len: int(duty.data.committee_length),
+      data: data)
+
+  var subs: seq[RestPqDasSingleAttestationSubmission]
+  for reg in registered:
+    let blsRes = await reg.validator.getAttestationSignature(
+      fork, genesisRoot, reg.data)
+    let blsOpt =
+      if blsRes.isOk(): Opt.some(blsRes.get())
+      else: Opt.none(ValidatorSig)
+    var xmssOpt = Opt.none(XMSSSignature)
+    if reg.validator.xmssPubkey.isOk():
+      let xmssRes = await reg.validator.getPqAttestationSignature(
+        fork, genesisRoot, reg.data)
+      if xmssRes.isOk():
+        xmssOpt = Opt.some(xmssRes.get())
+    if blsOpt.isNone and xmssOpt.isNone:
+      warn "Unable to sign PQ-DAS attestation with either BLS or XMSS",
+        validator = shortLog(reg.validator)
+      continue
+    subs.add RestPqDasSingleAttestationSubmission(
+      committee_index: distinctBase(reg.committee_index),
+      attester_index: distinctBase(reg.validator_index),
+      data: data,
+      bls_signature: blsOpt,
+      xmss_signature: xmssOpt)
+
+  for it in registered:
+    it.validator.doppelgangerActivity(slot.epoch)
+
+  if subs.len > 0:
+    try:
+      discard await vc.submitPoolAttestationsV2(
+        subs, ConsensusFork.PqDas,
+        vc.getMode()[FnKind.submitPoolAttestations])
+    except ValidatorApiError as exc:
+      warn "PQ-DAS attestations rejected by beacon node",
+        slot = slot, reason = exc.getFailureReason()
+  data
+
 proc publishAttestationsAndAggregatesV2(
     service: AttestationServiceRef,
     slot: Slot,
@@ -633,6 +718,10 @@ proc publishAttestationsAndAggregatesV2(
 
   if consensusFork < ConsensusFork.Electra:
     warn "Unsupported fork for attestations", consensusFork
+    return
+
+  if consensusFork == ConsensusFork.PqDas:
+    discard await service.produceAndPublishPqDasAttestations(slot, duties)
     return
 
   if consensusFork == ConsensusFork.Izar:

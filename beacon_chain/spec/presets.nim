@@ -125,6 +125,8 @@ type
     HEZE_FORK_EPOCH*: Epoch
     IZAR_FORK_VERSION*: Version
     IZAR_FORK_EPOCH*: Epoch
+    PQ_DAS_FORK_VERSION*: Version
+    PQ_DAS_FORK_EPOCH*: Epoch
 
     # Time parameters
     timeParams*: TimeParams
@@ -137,6 +139,13 @@ type
     # https://github.com/ethereum/consensus-specs/blob/v1.7.3/specs/izar/beacon-chain.md#attesting-set
     CORE_SIZE*: uint64
     ORBIT_SIZE*: uint64
+    # PQ-DAS v1.1 transition and BLS effective balance modifier
+    PQ_ACTIVATION_DELAY_EPOCHS*: uint64
+    BLS_HAIRCUT_START_DELAY_EPOCHS*: uint64
+    BLS_HAIRCUT_DURATION_EPOCHS*: uint64
+    BLS_HAIRCUT_FLOOR_BPS*: uint64
+    SUBNETS_PER_NODE_PQ_DAS*: uint64
+    LEAN_NODE_DECOY_SUBNETS*: uint64
     SHARD_COMMITTEE_PERIOD*: uint64
     ETH1_FOLLOW_DISTANCE*: uint64
 
@@ -309,6 +318,15 @@ when const_preset == "mainnet":
     # Izar
     IZAR_FORK_VERSION: Version [byte 0x09, 0x00, 0x00, 0x00],
     IZAR_FORK_EPOCH: FAR_FUTURE_EPOCH,
+    # PQ-DAS
+    PQ_DAS_FORK_VERSION: Version [byte 0xda, 0x50, 0x00, 0x00],
+    PQ_DAS_FORK_EPOCH: FAR_FUTURE_EPOCH,
+    PQ_ACTIVATION_DELAY_EPOCHS: 2,
+    BLS_HAIRCUT_START_DELAY_EPOCHS: 0,
+    BLS_HAIRCUT_DURATION_EPOCHS: 4725,
+    BLS_HAIRCUT_FLOOR_BPS: 6000,
+    SUBNETS_PER_NODE_PQ_DAS: 4,
+    LEAN_NODE_DECOY_SUBNETS: 2,
 
     # Time parameters
     # ---------------------------------------------------------------
@@ -533,6 +551,15 @@ elif const_preset == "gnosis":
     # Izar
     IZAR_FORK_VERSION: Version [byte 0x09, 0x00, 0x00, 0x64],
     IZAR_FORK_EPOCH: FAR_FUTURE_EPOCH,
+    # PQ-DAS
+    PQ_DAS_FORK_VERSION: Version [byte 0xda, 0x50, 0x00, 0x64],
+    PQ_DAS_FORK_EPOCH: FAR_FUTURE_EPOCH,
+    PQ_ACTIVATION_DELAY_EPOCHS: 2,
+    BLS_HAIRCUT_START_DELAY_EPOCHS: 0,
+    BLS_HAIRCUT_DURATION_EPOCHS: 4725,
+    BLS_HAIRCUT_FLOOR_BPS: 6000,
+    SUBNETS_PER_NODE_PQ_DAS: 4,
+    LEAN_NODE_DECOY_SUBNETS: 2,
 
     # Time parameters
     # ---------------------------------------------------------------
@@ -750,6 +777,15 @@ elif const_preset == "minimal":
     # Izar
     IZAR_FORK_VERSION: Version [byte 0x09, 0x00, 0x00, 0x01],
     IZAR_FORK_EPOCH: Epoch(uint64.high),
+    # PQ-DAS
+    PQ_DAS_FORK_VERSION: Version [byte 0xda, 0x50, 0x00, 0x01],
+    PQ_DAS_FORK_EPOCH: FAR_FUTURE_EPOCH,
+    PQ_ACTIVATION_DELAY_EPOCHS: 2,
+    BLS_HAIRCUT_START_DELAY_EPOCHS: 0,
+    BLS_HAIRCUT_DURATION_EPOCHS: 16,
+    BLS_HAIRCUT_FLOOR_BPS: 6000,
+    SUBNETS_PER_NODE_PQ_DAS: 4,
+    LEAN_NODE_DECOY_SUBNETS: 2,
 
     # Time parameters
     # ---------------------------------------------------------------
@@ -1158,6 +1194,7 @@ proc readRuntimeConfig*(
   checkCompatibility MESSAGE_DOMAIN_VALID_SNAPPY
   checkCompatibility ATTESTATION_SUBNET_COUNT
   checkCompatibility ATTESTATION_SUBNET_COUNT_IZAR
+  checkCompatibility PQ_DAS_SUBNET_COUNT
   checkCompatibility ATTESTATION_SUBNET_EXTRA_BITS
   checkCompatibility ATTESTATION_SUBNET_PREFIX_BITS
 
@@ -1343,3 +1380,31 @@ func defaultLightClientDataMaxPeriods*(cfg: RuntimeConfig): uint64 =
 func defaultSyncHorizon*(timeParams: TimeParams): uint64 =
   (uint64(10 * 60) + timeParams.SLOT_DURATION.seconds.uint64 - 1) div
     timeParams.SLOT_DURATION.seconds.uint64
+
+func get_bls_effective_balance_factor_bps*(
+    cfg: RuntimeConfig, epoch: Epoch): uint64 =
+  ## Linearly scale legacy BLS effective balance from 100% (10,000 bps) down to
+  ## ``BLS_HAIRCUT_FLOOR_BPS`` (6,000 bps = 60%) over
+  ## ``BLS_HAIRCUT_DURATION_EPOCHS`` epochs starting at
+  ## ``PQ_DAS_FORK_EPOCH + BLS_HAIRCUT_START_DELAY_EPOCHS``.
+  ## Safe when ``PQ_DAS_FORK_EPOCH == FAR_FUTURE_EPOCH``.
+  if cfg.PQ_DAS_FORK_EPOCH.uint64 == FAR_FUTURE_EPOCH.uint64:
+    return BLS_HAIRCUT_SCALE
+  let start_epoch =
+    if cfg.PQ_DAS_FORK_EPOCH.uint64 >
+        uint64.high - cfg.BLS_HAIRCUT_START_DELAY_EPOCHS:
+      FAR_FUTURE_EPOCH
+    else:
+      Epoch(cfg.PQ_DAS_FORK_EPOCH.uint64 + cfg.BLS_HAIRCUT_START_DELAY_EPOCHS)
+  if epoch.uint64 <= start_epoch.uint64:
+    return BLS_HAIRCUT_SCALE
+  let elapsed = epoch.uint64 - start_epoch.uint64
+  if cfg.BLS_HAIRCUT_DURATION_EPOCHS == 0 or
+      elapsed >= cfg.BLS_HAIRCUT_DURATION_EPOCHS:
+    return cfg.BLS_HAIRCUT_FLOOR_BPS
+  let
+    floor_bps = min(cfg.BLS_HAIRCUT_FLOOR_BPS, BLS_HAIRCUT_SCALE)
+    reduction =
+      ((BLS_HAIRCUT_SCALE - floor_bps) * elapsed) div
+        cfg.BLS_HAIRCUT_DURATION_EPOCHS
+  BLS_HAIRCUT_SCALE - reduction

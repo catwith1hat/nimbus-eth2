@@ -30,10 +30,12 @@ type
     of ValidatorStorageKind.Identifier:
       ident: ValidatorIdent
 
-static: doAssert(high(ConsensusFork) == ConsensusFork.Izar,
+static: doAssert(high(ConsensusFork) == ConsensusFork.PqDas,
           "Update OptionalForks constant!")
 const
-  OptionalForks* = {ConsensusFork.Gloas, ConsensusFork.Heze, ConsensusFork.Izar}
+  OptionalForks* = {
+    ConsensusFork.Gloas, ConsensusFork.Heze, ConsensusFork.Izar,
+    ConsensusFork.PqDas}
     ## When a new ConsensusFork is added and before this fork is activated on
     ## `mainnet`, it should be part of `OptionalForks`.
     ## In this case, the client will ignore missing <FORKNAME>_VERSION

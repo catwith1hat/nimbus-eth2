@@ -297,8 +297,12 @@ proc publishBlockV3(
             raise exc
 
         signedBlockContents =
-          RestPublishedSignedBlockContents.init(
-            forkyMaybeBlindedBlck, blockRoot, signature)
+          when consensusFork == ConsensusFork.PqDas:
+            RestPublishedSignedBlockContents.init(
+              forkyMaybeBlindedBlck, blockRoot, signature.toConsensusSignature())
+          else:
+            RestPublishedSignedBlockContents.init(
+              forkyMaybeBlindedBlck, blockRoot, signature)
 
         res =
           try:
@@ -407,12 +411,21 @@ proc signAndPublishBlock(
       debug "Block signature process has been interrupted"
       raise exc
 
-  let signedBlockContents = RestPublishedSignedBlockContents.init(
-    consensusFork.BlockContents(
-      `block`: forkyBlck,
-      kzg_proofs: default(fulu.KzgProofs),
-      blobs: default(deneb.Blobs)),
-    blockRoot, signature)
+  let signedBlockContents =
+    when consensusFork == ConsensusFork.PqDas:
+      RestPublishedSignedBlockContents.init(
+        consensusFork.BlockContents(
+          `block`: forkyBlck,
+          kzg_proofs: default(fulu.KzgProofs),
+          blobs: default(deneb.Blobs)),
+        blockRoot, signature.toConsensusSignature())
+    else:
+      RestPublishedSignedBlockContents.init(
+        consensusFork.BlockContents(
+          `block`: forkyBlck,
+          kzg_proofs: default(fulu.KzgProofs),
+          blobs: default(deneb.Blobs)),
+        blockRoot, signature)
 
   let accepted =
     try:
@@ -563,8 +576,8 @@ proc publishBlockV4(
           slot, fork, genesisRoot, vindex, validator,
           forkyContents.`block`, response.builderUrl)).valueOr:
           return
-        when consensusFork >= ConsensusFork.Heze:
-          debugHezeComment "stub: reveal Heze payload envelope contents"
+        when consensusFork in {ConsensusFork.Heze, ConsensusFork.PqDas}:
+          debugHezeComment "stub: reveal Heze/PQ-DAS payload envelope contents"
           discard blockRoot
         else:
           await vc.revealPayloadEnvelopeContents(

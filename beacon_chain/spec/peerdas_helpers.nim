@@ -416,7 +416,7 @@ proc assemble_data_column_sidecars*(
   sidecars
 
 proc assemble_data_column_sidecars*(
-    signed_beacon_block: izar.SignedBeaconBlock,
+    signed_beacon_block: izar.SignedBeaconBlock | pq_das.SignedBeaconBlock,
     blobs: seq[KzgBlob], cell_proofs: seq[KzgProof],
     columns: ColumnMap): gloas.DataColumnSidecars =
   ## PQ reuses Gloas sidecars, which depend only on the bid's commitments and

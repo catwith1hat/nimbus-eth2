@@ -275,7 +275,7 @@ func getMissingColumnsLog(
           res.add(shortLog(forkyBlck.root) & ":" & $map)
           missingCount += float(len(map))
           totalCount += blocksColumnsCount
-      elif consensusFork in ConsensusFork.Gloas .. ConsensusFork.Izar:
+      elif consensusFork in ConsensusFork.Gloas .. ConsensusFork.PqDas:
         if len(forkyBlck.message.body.signed_execution_payload_bid.
                message.blob_kzg_commitments) > 0:
           let map =
@@ -332,7 +332,7 @@ func getSidecarsHorizon(
   withConsensusFork(fork):
     when consensusFork < ConsensusFork.Fulu:
       raiseAssert "Incorrect fork"
-    elif consensusFork <= ConsensusFork.Izar:
+    elif consensusFork <= ConsensusFork.PqDas:
       dag.cfg.MIN_EPOCHS_FOR_DATA_COLUMN_SIDECARS_REQUESTS * SLOTS_PER_EPOCH
     else:
       raiseAssert "Unsupported fork"
@@ -416,7 +416,7 @@ func getMissingIndicesLog(
 func getMissingIndicesLog(
     overseer: SyncOverseerRef2,
     blck: gloas.SignedBeaconBlock | heze.SignedBeaconBlock |
-          izar.SignedBeaconBlock
+          izar.SignedBeaconBlock | pq_das.SignedBeaconBlock
 ): string =
   let map =
     if len(blck.message.body.signed_execution_payload_bid.
@@ -437,7 +437,7 @@ func getMissingIndicesLog(
       shortLog(default(ColumnMap))
     elif consensusFork == ConsensusFork.Fulu:
       overseer.getMissingIndicesLog(forkyBlck)
-    elif consensusFork in ConsensusFork.Gloas .. ConsensusFork.Izar:
+    elif consensusFork in ConsensusFork.Gloas .. ConsensusFork.PqDas:
       overseer.getMissingIndicesLog(forkyBlck)
     else:
       raiseAssert "Unsupported fork"
@@ -549,7 +549,7 @@ proc createQueues(
         default(ColumnMap)
       elif consensusFork == ConsensusFork.Fulu:
         overseer.fuluColumnQuarantine[].getMissingColumnsMap(bid.root)
-      elif consensusFork in ConsensusFork.Gloas .. ConsensusFork.Izar:
+      elif consensusFork in ConsensusFork.Gloas .. ConsensusFork.PqDas:
         overseer.gloasColumnQuarantine[].getMissingColumnsMap(bid.root)
       else:
         raiseAssert "Unsupported fork!"
@@ -600,7 +600,7 @@ proc createQueues(
                 MsgSource.sync, forkyBlck,
                 Opt.some(default(fulu.DataColumnSidecarsForImport)),
                 maybeFinalized = maybeFinalized)).mapErr(toSyncVerifierError)
-        elif consensusFork in ConsensusFork.Gloas .. ConsensusFork.Izar:
+        elif consensusFork in ConsensusFork.Gloas .. ConsensusFork.PqDas:
           if overseer.shouldGetColumns(forkyBlck.message.slot):
             # TODO (cheatfate): templates does not support `var` arguments.
             let res =
@@ -712,7 +712,7 @@ proc createQueues(
           (await overseer.blockProcessor.addBlock(
             MsgSource.sync, forkyBlck, cres,
             maybeFinalized = maybeFinalized)).mapErr(toSyncVerifierError)
-      elif consensusFork in ConsensusFork.Gloas .. ConsensusFork.Izar:
+      elif consensusFork in ConsensusFork.Gloas .. ConsensusFork.PqDas:
         let
           commitmentsLen =
             len(forkyBlck.message.body.signed_execution_payload_bid.
@@ -1178,7 +1178,7 @@ proc verifyBlock(
 proc verifyBlock(
     overseer: SyncOverseerRef2,
     gloasBlock: gloas.SignedBeaconBlock | heze.SignedBeaconBlock |
-                izar.SignedBeaconBlock,
+                izar.SignedBeaconBlock | pq_das.SignedBeaconBlock,
     maybeFinalized: bool
 ): Future[Result[void, SyncVerifierError]] {.async: (raises: [CancelledError]).} =
   # Gloas fork processes blocks without sidecars.
@@ -1463,7 +1463,7 @@ proc getMissingColumnsBlocksAndRequest(
               break
             if bres.columnBlocksCount() >= peerEntry.maxBlocksPerRequest:
               break
-      elif consensusFork in ConsensusFork.Gloas .. ConsensusFork.Izar:
+      elif consensusFork in ConsensusFork.Gloas .. ConsensusFork.PqDas:
         let
           blockRoot = forkyBlck.root
           request =
@@ -1899,7 +1899,7 @@ proc doRootSyncStep(
         withBlck(signedBlock[]):
           when consensusFork < ConsensusFork.Gloas:
             false
-          elif consensusFork in ConsensusFork.Gloas .. ConsensusFork.Izar:
+          elif consensusFork in ConsensusFork.Gloas .. ConsensusFork.PqDas:
             true
           else:
             raiseAssert "Unsupported fork!"
@@ -1922,7 +1922,7 @@ proc doRootSyncStep(
               overseer.missingSidecars.excl(forkyBlck.root)
               when consensusFork == ConsensusFork.Fulu:
                 overseer.fuluColumnQuarantine[].remove(forkyBlck.root)
-              elif consensusFork in ConsensusFork.Gloas .. ConsensusFork.Izar:
+              elif consensusFork in ConsensusFork.Gloas .. ConsensusFork.PqDas:
                 overseer.gloasColumnQuarantine[].remove(forkyBlck.root)
                 overseer.gloasEnvelopeQuarantine[].remove(forkyBlck.root)
             debug "Block verification NOT passed", reason = $res.error
@@ -1949,7 +1949,7 @@ proc doRootSyncStep(
               overseer.missingSidecars.excl(forkyBlck.root)
               when consensusFork == ConsensusFork.Fulu:
                 overseer.fuluColumnQuarantine[].remove(forkyBlck.root)
-              elif consensusFork in ConsensusFork.Gloas .. ConsensusFork.Izar:
+              elif consensusFork in ConsensusFork.Gloas .. ConsensusFork.PqDas:
                 overseer.gloasColumnQuarantine[].remove(forkyBlck.root)
                 overseer.gloasEnvelopeQuarantine[].remove(forkyBlck.root)
             debug "Block is unviable",
@@ -2130,7 +2130,7 @@ proc handleEnvelopeVerificationErrors(
     entry: SyncDagEntryRef,
     reason: SyncVerifierError,
     signedBlock: gloas.SignedBeaconBlock | heze.SignedBeaconBlock |
-                 izar.SignedBeaconBlock,
+                 izar.SignedBeaconBlock | pq_das.SignedBeaconBlock,
     signedEnvelope: AnySignedExecutionPayloadEnvelope,
     sidecars: Opt[gloas.DataColumnSidecars]
 ) =
@@ -2194,7 +2194,7 @@ proc doGloasEnvelopeVerification(
     peer: Peer,
     entry: SyncDagEntryRef,
     signedBlock: gloas.SignedBeaconBlock | heze.SignedBeaconBlock |
-                 izar.SignedBeaconBlock,
+                 izar.SignedBeaconBlock | pq_das.SignedBeaconBlock,
     signedEnvelope: AnySignedExecutionPayloadEnvelope
 ): Future[void] {.async: (raises: [CancelledError]).} =
   let
@@ -2374,7 +2374,7 @@ proc doRootSidecarsSyncStep(
           overseer.blockQuarantine[].remove(forkyBlck)
           entry.flags.excl(DagEntryFlag.MissingSidecars)
           overseer.missingSidecars.excl(forkyBlck.root)
-      elif consensusFork in ConsensusFork.Gloas .. ConsensusFork.Izar:
+      elif consensusFork in ConsensusFork.Gloas .. ConsensusFork.PqDas:
         let entry = overseer.sdag.getRootEntry(forkyBlck.root).valueOr:
           continue
         if DagEntryFlag.MissingEnvelope notin entry.flags:
@@ -2481,7 +2481,7 @@ proc doRootEnvelopeSyncStep(
     withBlck(record.signedBlock):
       when consensusFork < ConsensusFork.Gloas:
         discard
-      elif consensusFork in ConsensusFork.Gloas .. ConsensusFork.Izar:
+      elif consensusFork in ConsensusFork.Gloas .. ConsensusFork.PqDas:
         let bres = await overseer.verifyBlock(forkyBlck, maybeFinalized = false)
         if bres.isOk() or (bres.error == SyncVerifierError.Duplicate):
           debug "Envelope block verification response",
@@ -2606,7 +2606,7 @@ proc doRangeSyncStep(
       withConsensusFork(consensusFork):
         when consensusFork < ConsensusFork.Gloas:
           toResponse(blocks.asSeq())
-        elif consensusFork in ConsensusFork.Gloas .. ConsensusFork.Izar:
+        elif consensusFork in ConsensusFork.Gloas .. ConsensusFork.PqDas:
           let
             payloads =
               (await executionPayloadEnvelopesByRange(
@@ -2717,7 +2717,7 @@ proc peekBackfillRange(
 
   for i in startIndex .. endIndex:
     withConsensusFork(dag.cfg.consensusForkAtEpoch(bids[i].slot.epoch())):
-      when consensusFork in ConsensusFork.Fulu .. ConsensusFork.Izar:
+      when consensusFork in ConsensusFork.Fulu .. ConsensusFork.PqDas:
         let signedBlock = dag.getForkedBlock(bids[i]).valueOr:
           continue
         res.add(SyncResponseItem.init(newClone signedBlock.asSigned(), nil))
@@ -2804,7 +2804,7 @@ proc checkPeerColumnSidecars(
                 else:
                   overseer.fuluColumnQuarantine[].getMissingColumnsMap(
                     forkyBlck.root)
-              elif consensusFork in ConsensusFork.Gloas .. ConsensusFork.Izar:
+              elif consensusFork in ConsensusFork.Gloas .. ConsensusFork.PqDas:
                 if len(forkyBlck.message.body.signed_execution_payload_bid.
                        message.blob_kzg_commitments) == 0:
                   ColumnMap()
@@ -3247,7 +3247,7 @@ proc doRangeSidecarsStep(
 
           peerEntry.setWorking()
 
-        elif consensusFork in ConsensusFork.Gloas .. ConsensusFork.Izar:
+        elif consensusFork in ConsensusFork.Gloas .. ConsensusFork.PqDas:
           let pdata =
             overseer.checkPeerColumnSidecars(
               peer, items, request, direction).valueOr:
@@ -3323,7 +3323,7 @@ proc doRangeSidecarsStep(
         withConsensusFork(fork):
           when consensusFork == ConsensusFork.Fulu:
             overseer.fuluColumnQuarantine[].remove(item.signedBlock[].root)
-          elif consensusFork in ConsensusFork.Gloas .. ConsensusFork.Izar:
+          elif consensusFork in ConsensusFork.Gloas .. ConsensusFork.PqDas:
             overseer.gloasColumnQuarantine[].remove(item.signedBlock[].root)
           else:
             raiseAssert("Unsupported fork!")
@@ -3760,7 +3760,7 @@ proc gossipMonitoringLoop(
                   else:
                     false
               (forkyBlck.toBlockId(), res, false)
-            elif consensusFork in ConsensusFork.Gloas .. ConsensusFork.Izar:
+            elif consensusFork in ConsensusFork.Gloas .. ConsensusFork.PqDas:
               let res =
                 if len(forkyBlck.message.body.signed_execution_payload_bid.
                   message.blob_kzg_commitments) == 0:
@@ -4109,7 +4109,7 @@ proc doLateBlockProcessing(
 proc doLateBlockProcessing(
     overseer: SyncOverseerRef2,
     gloasBlock: gloas.SignedBeaconBlock | heze.SignedBeaconBlock |
-                izar.SignedBeaconBlock,
+                izar.SignedBeaconBlock | pq_das.SignedBeaconBlock,
     src: BlocksSource
 ): Future[bool] {.async: (raises: [CancelledError]).} =
   let
@@ -4520,7 +4520,7 @@ proc debugRootSyncJsonDump*(overseer: SyncOverseerRef2): string =
         elif consensusFork == ConsensusFork.Fulu:
           $(overseer.fuluColumnQuarantine[].getMissingColumnsMap(
             entry.blockId.root))
-        elif consensusFork in ConsensusFork.Gloas .. ConsensusFork.Izar:
+        elif consensusFork in ConsensusFork.Gloas .. ConsensusFork.PqDas:
           $(overseer.gloasColumnQuarantine[].getMissingColumnsMap(
             entry.blockId.root))
         else:

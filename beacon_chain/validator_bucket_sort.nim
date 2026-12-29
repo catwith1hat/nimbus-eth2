@@ -11,6 +11,7 @@ import std/typetraits
 import ./spec/crypto
 from ./spec/datatypes/base import Validator, ValidatorIndex, pubkey, `==`
 from ./spec/datatypes/gloas import Builder
+from ./spec/datatypes/pq_das import PqDasBuilder, PqDasValidator, pubkey
 
 const
   BUCKET_BITS = 9    # >= 13 gets slow to construct
@@ -35,7 +36,8 @@ template getBucketNumber(h: ValidatorPubKey): uint =
   ((h.blob[0] * 256 + h.blob[1]) and BUCKET_MASK)
 
 func sortValidatorBuckets*(
-    validators: seq[Builder] | seq[Validator]):
+    validators: seq[Builder] | seq[Validator] |
+                seq[PqDasBuilder] | seq[PqDasValidator]):
     ref BucketSortedValidators {.noinline.} =
   var bucketSizes: array[NUM_BUCKETS, uint]
   for validator in validators:
@@ -70,7 +72,9 @@ func add*(
   bucketSortedValidators.extraItems.add validatorIndex
 
 func findValidatorIndex*(
-    validators: seq[Builder] | seq[Validator], bsv: BucketSortedValidators,
+    validators: seq[Builder] | seq[Validator] |
+                seq[PqDasBuilder] | seq[PqDasValidator],
+    bsv: BucketSortedValidators,
     pubkey: ValidatorPubKey): Opt[ValidatorIndex] =
   for validatorIndex in bsv.extraItems:
     if validators[validatorIndex.distinctBase].pubkey == pubkey:

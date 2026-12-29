@@ -59,7 +59,38 @@ proc servePayloadAttestation(
 
   let res =
     try:
-      if consensusFork == ConsensusFork.Izar:
+      if consensusFork == ConsensusFork.PqDas:
+        let sigRes =
+          if item.validator.xmssPubkey.isOk():
+            let xres = await getPqPayloadAttestationSignature(
+              item.validator, fork, vc.beaconGenesis.genesis_validators_root,
+              data)
+            if xres.isOk():
+              Result[ConsensusSignature, string].ok(
+                toConsensusSignature(xres.get()))
+            else:
+              Result[ConsensusSignature, string].err(xres.error())
+          else:
+            let bres = await getPayloadAttestationSignature(
+              item.validator, fork, vc.beaconGenesis.genesis_validators_root,
+              data)
+            if bres.isOk():
+              Result[ConsensusSignature, string].ok(
+                toConsensusSignature(bres.get()))
+            else:
+              Result[ConsensusSignature, string].err(bres.error())
+        if sigRes.isErr():
+          warn "Unable to sign PQ-DAS payload attestation",
+               reason = sigRes.error()
+          return false
+        let message = PqDasPayloadAttestationMessage(
+          validator_index: item.validator_index,
+          data: data,
+          signature: sigRes.get())
+        await vc.submitPoolPayloadAttestations(
+          @[message], consensusFork,
+          vc.getMode()[FnKind.submitPoolPayloadAttestations])
+      elif consensusFork == ConsensusFork.Izar:
         # [Modified in Izar] XMSS signature at the PTC leaf of the slot
         signAndSubmit(
           PqPayloadAttestationMessage, getPqPayloadAttestationSignature)

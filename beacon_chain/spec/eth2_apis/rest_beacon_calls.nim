@@ -24,7 +24,8 @@ type
     ElectraSignedBlockContents |
     FuluSignedBlockContents |
     gloas.SignedBeaconBlock |
-    heze.SignedBeaconBlock | izar.SignedBeaconBlock
+    heze.SignedBeaconBlock | izar.SignedBeaconBlock |
+    pq_das.SignedBeaconBlock
 
 proc getGenesis*(): RestResponse[GetGenesisResponse] {.
      rest, endpoint: "/eth/v1/beacon/genesis",
@@ -209,6 +210,13 @@ proc publishBlockV2(
    meth: MethodPost.}
   ## A PQ block is published without a contents wrapper, like a Gloas one
 
+proc publishBlockV2(
+    broadcast_validation: Option[BroadcastValidationType],
+    body: pq_das.SignedBeaconBlock
+): RestPlainResponse {.rest, endpoint: "/eth/v2/beacon/blocks",
+   meth: MethodPost.}
+  ## A PQ-DAS block is published without a contents wrapper, like a Gloas one
+
 proc publishBlockV2*(
     client: RestClientRef,
     broadcast_validation: Option[BroadcastValidationType],
@@ -370,13 +378,13 @@ proc getPoolAttestationsV2Plain*(
   ## https://ethereum.github.io/beacon-APIs/?urls.primaryName=dev#/Beacon/getPoolAttestationsV2
 
 proc submitPoolAttestationsV2Plain*(
-    body: seq[ForkyAttestation]
+    body: seq[ForkyAttestation] | seq[RestPqDasSingleAttestationSubmission]
 ): RestPlainResponse {.
      rest, endpoint: "/eth/v2/beacon/pool/attestations",
      meth: MethodPost.}
   ## https://ethereum.github.io/beacon-APIs/?urls.primaryName=dev#/Beacon/submitPoolAttestationsV2
 
-proc submitPoolAttestationsV2*[T: ForkyAttestation](
+proc submitPoolAttestationsV2*[T: ForkyAttestation | RestPqDasSingleAttestationSubmission](
     client: RestClientRef,
     fork: ConsensusFork,
     body: seq[T]
@@ -399,7 +407,7 @@ proc submitPoolAttestations2Ssz*[T: ForkyAttestation](
     extraHeaders = @[("eth-consensus-version", fork.toString())])
 
 proc submitPoolPayloadAttestationsPlain*(
-    body: seq[PayloadAttestationMessage]
+    body: seq[PayloadAttestationMessage] | seq[PqDasPayloadAttestationMessage]
 ): RestPlainResponse {.
      rest, endpoint: "/eth/v1/beacon/pool/payload_attestations",
      meth: MethodPost.}
@@ -408,7 +416,7 @@ proc submitPoolPayloadAttestationsPlain*(
 proc submitPoolPayloadAttestations*(
     client: RestClientRef,
     fork: ConsensusFork,
-    body: seq[PayloadAttestationMessage]
+    body: seq[PayloadAttestationMessage] | seq[PqDasPayloadAttestationMessage]
 ): Future[RestPlainResponse] {.
    async: (raises: [CancelledError, RestEncodingError, RestDnsResolveError,
                     RestCommunicationError], raw: true).} =

@@ -106,7 +106,7 @@ proc submitBlindedBlock*(
   )
 
 proc submitSignedBeaconBlockPlain*(
-    body: gloas.SignedBeaconBlock,
+    body: gloas.SignedBeaconBlock | pq_das.SignedBeaconBlock,
 ): RestPlainResponse {.
   rest, endpoint: "/eth/v1/builder/beacon_blocks",
   meth: MethodPost, connection: {Dedicated, Close}.}
@@ -114,7 +114,7 @@ proc submitSignedBeaconBlockPlain*(
 
 proc submitSignedBeaconBlock*(
     client: RestClientRef,
-    body: gloas.SignedBeaconBlock,
+    body: gloas.SignedBeaconBlock | pq_das.SignedBeaconBlock,
 ): Future[RestPlainResponse] {.
   async: (raises: [CancelledError, RestEncodingError, RestDnsResolveError,
                    RestCommunicationError], raw: true).} =

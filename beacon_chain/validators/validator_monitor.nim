@@ -576,7 +576,8 @@ proc registerEpochInfo*(
             validator = id
 
 
-      when state isnot phase0.BeaconState and state isnot izar.BeaconState:
+      when state isnot phase0.BeaconState and state isnot izar.BeaconState and
+          state isnot pq_das.BeaconState:
         # altair+, except PQ which has no sync committees
         # Indicates the number of sync committee signatures that made it into
         # a sync aggregate in the current_epoch (state.epoch - 1).
@@ -935,7 +936,8 @@ proc registerVoluntaryExit*(
 
 proc registerProposerSlashing*(
     self: var ValidatorMonitor, src: MsgSource,
-    slashing: ProposerSlashing | PqProposerSlashing) =
+    slashing:
+      ProposerSlashing | PqProposerSlashing | PqDasProposerSlashing) =
   let proposer = slashing.signed_header_1.message.proposer_index
 
   self.withMonitor(proposer):
@@ -957,7 +959,8 @@ proc registerAttesterSlashing*(
     self: var ValidatorMonitor, src: MsgSource,
     slashing:
       phase0.AttesterSlashing | electra.AttesterSlashing |
-      gloas.AttesterSlashing | izar.AttesterSlashing) =
+      gloas.AttesterSlashing | izar.AttesterSlashing |
+      pq_das.AttesterSlashing) =
   let data = slashing.attestation_1.data
 
   for idx in slashing.attestation_2.attesting_indices:

@@ -104,7 +104,7 @@ func getMaxAggregationBitsLength(fork: ConsensusFork): uint64 =
   withConsensusFork(fork):
     when consensusFork < ConsensusFork.Electra:
       MAX_VALIDATORS_PER_COMMITTEE
-    elif consensusFork <= ConsensusFork.Izar:
+    elif consensusFork <= ConsensusFork.PqDas:
       MAX_VALIDATORS_PER_COMMITTEE * MAX_COMMITTEES_PER_SLOT
     else:
       {.error: "getMaxAggregationBitsLength: unsupported fork!"}
@@ -2170,7 +2170,7 @@ proc producePayloadAttestationData*(
 
 proc submitPoolAttestationsV2*(
     vc: ValidatorClientRef,
-    data: seq[ForkyAttestation],
+    data: seq[ForkyAttestation] | seq[RestPqDasSingleAttestationSubmission],
     fork: ConsensusFork,
     strategy: ApiStrategyKind
 ): Future[bool] {.async: (raises: [CancelledError, ValidatorApiError]).} =
@@ -2314,7 +2314,8 @@ template submitPoolPayloadAttestationsRequest(
 
 proc submitPoolPayloadAttestations*(
     vc: ValidatorClientRef,
-    data: seq[PayloadAttestationMessage] | seq[PqPayloadAttestationMessage],
+    data: seq[PayloadAttestationMessage] | seq[PqPayloadAttestationMessage] |
+          seq[PqDasPayloadAttestationMessage],
     fork: ConsensusFork,
     strategy: ApiStrategyKind
 ): Future[bool] {.async: (raises: [CancelledError, ValidatorApiError]).} =
@@ -3470,6 +3471,9 @@ proc publishBlockV2*(
         of ConsensusFork.Heze:
           publishBlockV2(it, some(broadcast_validation), data.hezeData,
                          builderUrl)
+        of ConsensusFork.PqDas:
+          publishBlockV2(it, some(broadcast_validation), data.pqDasData,
+                         builderUrl)
         of ConsensusFork.Izar:
           # SSZ, without `broadcast_validation`, as in the REST shapes used on
           # the PQ devnet
@@ -3531,6 +3535,8 @@ proc publishBlockV2*(
         publishBlockV2(it, some(broadcast_validation), data.gloasData)
       of ConsensusFork.Heze:
         publishBlockV2(it, some(broadcast_validation), data.hezeData)
+      of ConsensusFork.PqDas:
+        publishBlockV2(it, some(broadcast_validation), data.pqDasData)
       of ConsensusFork.Izar:
         # SSZ, without `broadcast_validation`, as in the REST shapes used on
         # the PQ devnet
