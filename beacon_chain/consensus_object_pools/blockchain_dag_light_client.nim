@@ -208,14 +208,16 @@ func shouldImportLcData(dag: ChainDAGRef): bool =
   # [Modified in Izar] PQ removes sync committees and the light client protocol
   dag.lcDataStore.importMode != LightClientDataImportMode.None and
   dag.cfg.ALTAIR_FORK_EPOCH != FAR_FUTURE_EPOCH and
-  dag.cfg.IZAR_FORK_EPOCH == FAR_FUTURE_EPOCH
+  dag.cfg.IZAR_FORK_EPOCH == FAR_FUTURE_EPOCH and
+  dag.cfg.PQ_DAS_FORK_EPOCH == FAR_FUTURE_EPOCH
 
 # https://github.com/ethereum/consensus-specs/blob/v1.7.3/specs/izar/p2p-interface.md#introduction
 func shouldServeLightClientSync*(cfg: RuntimeConfig, serve: bool): bool =
   ## Whether to register the light client Req/Resp protocol.
   ## PQ removes sync committees and the light client protocol, and no light
   ## client data is imported once PQ is scheduled.
-  serve and cfg.IZAR_FORK_EPOCH == FAR_FUTURE_EPOCH
+  serve and cfg.IZAR_FORK_EPOCH == FAR_FUTURE_EPOCH and
+    cfg.PQ_DAS_FORK_EPOCH == FAR_FUTURE_EPOCH
 
 func deleteLightClientData*(dag: ChainDAGRef, bid: BlockId) =
   ## Delete cached light client data for a given block. This needs to be called

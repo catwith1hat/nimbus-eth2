@@ -133,7 +133,8 @@ proc initLightClient*(
 func shouldSyncLightClient(node: BeaconNode): bool =
   ## PQ removes the light client protocol.
   node.config.syncLightClient and
-    node.dag.cfg.IZAR_FORK_EPOCH == FAR_FUTURE_EPOCH
+    node.dag.cfg.IZAR_FORK_EPOCH == FAR_FUTURE_EPOCH and
+    node.dag.cfg.PQ_DAS_FORK_EPOCH == FAR_FUTURE_EPOCH
 
 proc startLightClient*(node: BeaconNode) =
   if not node.shouldSyncLightClient:
