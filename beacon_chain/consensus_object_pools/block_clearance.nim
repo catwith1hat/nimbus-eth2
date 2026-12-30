@@ -193,7 +193,9 @@ proc addResolvedHeadBlock(
   when consensusFork == ConsensusFork.Izar:
     dag.updatePqValidatorKeys(state)
   elif consensusFork == ConsensusFork.PqDas:
-    dag.updateValidatorKeys(state.validators, true)
+    withState(state):
+      when consensusFork == ConsensusFork.PqDas:
+        dag.updateValidatorKeys(forkyState.data.validators.asSeq, true)
     dag.updatePqValidatorKeys(state)
   else:
     dag.updateValidatorKeys(

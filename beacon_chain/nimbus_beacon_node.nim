@@ -916,10 +916,12 @@ proc init*(
     path = config.validatorsDir()
 
   func getValidatorAndIdx(pubkey: ValidatorPubKey): Opt[ValidatorAndIndex] =
-    if dag.headState.kind == ConsensusFork.Izar:
-      # PQ validators have XMSS keys, so no BLS key matches
-      return Opt.none(ValidatorAndIndex)
-    getValidator(dag.headState.validators, pubkey)
+    withState(dag.headState):
+      when consensusFork == ConsensusFork.Izar:
+        # PQ validators have XMSS keys, so no BLS key matches
+        Opt.none(ValidatorAndIndex)
+      else:
+        getValidator(forkyState.data.validators, pubkey)
 
   func getCapellaForkVersion(): Opt[presets.Version] =
     Opt.some(metadata.cfg.CAPELLA_FORK_VERSION)
